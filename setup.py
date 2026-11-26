@@ -1,3 +1,5 @@
+from glob import glob
+
 from setuptools import find_packages, setup
 
 package_name = 'cnc_manager'
@@ -10,12 +12,14 @@ setup(
         ('share/ament_index/resource_index/packages',
             ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
+        ('share/' + package_name + '/launch', glob('launch/*.py')),
+        ('share/' + package_name + '/config', glob('config/*.yaml')),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
     maintainer='timo',
     maintainer_email='timo.schaffner@stud.hslu.ch',
-    description='Manager Node for Talking to a CNC Machine over ROS2',
+    description='CNC manager, fake GRBL node and launch for a GRBL CNC over ROS 2',
     license='MIT',
     extras_require={
         'test': [
@@ -24,8 +28,8 @@ setup(
     },
     entry_points={
         'console_scripts': [
-            'vibe_node = cnc_manager.manager_node_vibe:main',
-            'manager_node = cnc_manager.manager_node:main'
+            'manager_node = cnc_manager.manager_node:main',
+            'fake_grbl_node = cnc_manager.fake_grbl_node:main',
         ],
     },
 )

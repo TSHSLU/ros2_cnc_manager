@@ -1,0 +1,20 @@
+# cnc_manager parameters for the TTC450 Pro (GRBL 1.1h).
+# Lengths in mm and feeds in mm/min, like GRBL settings, so they can be compared with `$$`.
+# PRÜFEN vor dem ersten Hardware-Test: alle Werte mit «prüfen» sind Platzhalter.
+cnc_manager:
+  ros__parameters:
+    machine_id: cnc_001             # must match machine_id of grbl_ros (config/cnc001.yaml)
+
+    # Soft limits in machine coordinates (MPos after homing). GRBL homes to MPos 0 and the
+    # work area is negative. Deliberately small box; set it from $130-$132 (travel).
+    x_limits_mm: [-100.0, 0.0]      # prüfen
+    y_limits_mm: [-100.0, 0.0]      # prüfen
+    z_limits_mm: [-40.0, 0.0]       # prüfen
+
+    jog_feed_mm_min: 600.0          # prüfen
+    move_feed_mm_min: 500.0         # move_to when the goal gives feed = 0; prüfen
+
+    # Probe: G91 G38.2 Z-<probe_max_mm> F<probe_feed_mm_min>, then G10 L20 P1 Z<probe_plate_mm>
+    probe_max_mm: 30.0              # prüfen
+    probe_feed_mm_min: 50.0         # prüfen
+    probe_plate_mm: 20.0            # plate thickness; prüfen (measure it)

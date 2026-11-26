@@ -1,338 +1,590 @@
 #!/usr/bin/env python3
-"""CNC Manager node: the single entry point between the rest of ROS and grbl_ros."""
+"""
+CNC manager: the only node that talks to grbl_ros (ARCHITECTURE.md §3 and §5).
 
-import json  # used to serialize the /cnc/status message as a JSON string
-import threading  # used for a lock that protects shared state between callbacks
-from collections import deque  # FIFO queue for G-code lines that wait to be sent
+It offers /cnc/* in SI units, checks every command against the state machine, builds GRBL lines
+with core/gcode.py and sends them one at a time to /<id>/send_gcode_cmd (dispatcher).
 
-import rclpy  # ROS 2 Python client library
-from rclpy.action import ActionClient  # client side of a ROS 2 action
-from rclpy.callback_groups import ReentrantCallbackGroup  # lets callbacks run in parallel
-from rclpy.executors import MultiThreadedExecutor  # executor that runs callbacks on several threads
-from rclpy.node import Node  # base class for every ROS 2 node
+What grbl_ros taught us (docs/PLAN.md log) and how this node copes with it:
+- A goal result does not mean "motion done": a goal returns early on hold, '$J' returns at once,
+  and grbl_ros can mix up replies. So an activity only ends when a status that arrived after the
+  line was sent reports Idle (settle()).
+- State and position are only published when someone sends '?', so the manager polls whenever no
+  goal is running.
+- Realtime bytes (pause, resume, stop) go to /<id>/realtime_cmd (patch P3) and never wait for the
+  dispatcher, so they also work while a goal is running.
+"""
 
-from geometry_msgs.msg import Pose  # message type of /<machine_id>/machine_position from grbl_ros
-from geometry_msgs.msg import Twist  # message type of /cnc/jog_cmd (velocity command)
-from sensor_msgs.msg import JointState  # message type of the position we publish (one joint per axis)
-from std_msgs.msg import String  # message type of /cnc/send_line, /cnc/send_file and /cnc/status
-from std_srvs.srv import Trigger  # service type of /cnc/home, /cnc/unlock and /cnc/stop
+import json
+import math
+import threading
+import time
 
-from grbl_msgs.action import SendGcodeCmd  # action: send one G-code line to grbl_ros
-from grbl_msgs.action import SendGcodeFile  # action: let grbl_ros stream a whole G-code file
-from grbl_msgs.msg import State  # message type of /<machine_id>/state from grbl_ros
-from grbl_msgs.srv import Stop  # service type of /<machine_id>/stop from grbl_ros
+from cnc_interfaces.action import MoveTo
+from cnc_interfaces.srv import StringCommand
+from geometry_msgs.msg import Pose, Vector3
+from grbl_msgs.action import SendGcodeCmd
+from grbl_msgs.msg import State
+import rclpy
+from rclpy.action import ActionClient, ActionServer, CancelResponse
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
+from rclpy.duration import Duration
+from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
+from rclpy.node import Node
+from sensor_msgs.msg import JointState
+from std_msgs.msg import String, UInt8
+from std_srvs.srv import Trigger
+import tf2_geometry_msgs  # noqa: F401  (registers PoseStamped with tf2)
+from tf2_ros import Buffer, TransformException, TransformListener
 
-# Names of the GRBL states, index = numeric value used by grbl_ros (grbl_ros/_logging.py STATE)
-GRBL_STATE_NAMES = ['IDLE', 'RUN', 'HOLD', 'JOG', 'ALARM', 'DOOR', 'CHECK', 'HOME', 'SLEEP']  # lookup table
+from .core import gcode, limits
+from .core.state_machine import (
+    ALARM, HOLD, HOMING, JOG, MDI, MOVING, PROBING, REALTIME_MISSING, RUNNING,
+    StateMachine)
 
-POLL_COMMAND = '?'  # GRBL real-time command that asks for a status report (state + position)
-
-
-class CncManager(Node):  # our node class, inherits all ROS functionality from Node
-    """Manage one GRBL CNC machine through the grbl_ros node."""
-
-    def __init__(self):  # constructor, runs once when the node is created
-        super().__init__('cnc_manager')  # register the node with the name "cnc_manager"
-
-        # ---------------- parameters ----------------
-        self.declare_parameter('machine_id', 'cnc_001')  # must match machine_id of grbl_ros
-        self.declare_parameter('poll_rate_hz', 2.0)  # how often we ask GRBL for state/position when idle
-        self.declare_parameter('status_rate_hz', 2.0)  # how often /cnc/status is published
-        self.declare_parameter('jog_period_s', 0.1)  # length of one jog step in seconds
-        self.declare_parameter('max_jog_feed_mm_min', 1000.0)  # upper limit for jog speed (mm/min)
-        self.declare_parameter('state_timeout_s', 3.0)  # no state for this long -> machine counts as offline
-        self.declare_parameter('joint_names', ['x_axis', 'y_axis', 'z_axis'])  # joint names for JointState
-        self.declare_parameter('use_grbl_stop_service', False)  # grbl_ros Stop service is broken, see proposal
-
-        self.machine_id = self.get_parameter('machine_id').value  # read machine id
-        poll_rate = self.get_parameter('poll_rate_hz').value  # read poll rate
-        status_rate = self.get_parameter('status_rate_hz').value  # read status rate
-        self.jog_period = self.get_parameter('jog_period_s').value  # read jog step length
-        self.max_jog_feed = self.get_parameter('max_jog_feed_mm_min').value  # read jog speed limit
-        self.state_timeout = self.get_parameter('state_timeout_s').value  # read offline timeout
-        self.joint_names = list(self.get_parameter('joint_names').value)  # read joint names
-        self.use_grbl_stop = self.get_parameter('use_grbl_stop_service').value  # read stop-service flag
-
-        # ---------------- internal state ----------------
-        self.lock = threading.Lock()  # protects the variables below, callbacks run on several threads
-        self.state_name = 'UNKNOWN'  # last GRBL state name received (IDLE, RUN, ALARM, ...)
-        self.state_code = -1  # last GRBL state number received, -1 = nothing received yet
-        self.last_state_time = None  # ROS time of the last state message, None = never
-        self.position = [0.0, 0.0, 0.0]  # last machine position x, y, z in metres
-        self.queue = deque()  # G-code lines waiting to be sent, one at a time
-        self.active_goal = None  # goal handle of the action that is running right now
-        self.active_command = None  # text of the command / file that is running right now
-        self.active_is_poll = False  # True if the running goal is only a "?" status poll
-        self.waiting_for_accept = False  # True between sending a goal and getting accept/reject
-        self.last_feedback = ''  # last feedback text from grbl_ros
-        self.last_result = ''  # short text describing the last finished command
-        self.counter = 0  # seconds since start, used for the "alive" log message
-
-        cb = ReentrantCallbackGroup()  # one group for everything so callbacks never block each other
-
-        # ---------------- connection to grbl_ros (see diagram, right side) ----------------
-        grbl = f'/{self.machine_id}'  # prefix of all grbl_ros topics, e.g. "/cnc_001"
-        self.create_subscription(State, f'{grbl}/state', self.on_grbl_state, 10, callback_group=cb)  # GRBL state
-        self.create_subscription(Pose, f'{grbl}/machine_position', self.on_grbl_position, 10,
-                                 callback_group=cb)  # GRBL machine position (metres)
-        self.cmd_client = ActionClient(self, SendGcodeCmd, f'{grbl}/send_gcode_cmd',
-                                       callback_group=cb)  # client for single G-code lines
-        self.file_client = ActionClient(self, SendGcodeFile, f'{grbl}/send_gcode_file',
-                                        callback_group=cb)  # client for whole G-code files
-        self.stop_client = self.create_client(Stop, f'{grbl}/stop', callback_group=cb)  # grbl_ros stop service
-
-        # ---------------- interface of the manager (see diagram, left side) ----------------
-        self.create_subscription(String, '/cnc/send_line', self.on_send_line, 10, callback_group=cb)  # G-code in
-        self.create_subscription(String, '/cnc/send_file', self.on_send_file, 10, callback_group=cb)  # file path in
-        self.create_subscription(Twist, '/cnc/jog_cmd', self.on_jog_cmd, 10, callback_group=cb)  # jog velocity in
-        self.create_service(Trigger, '/cnc/home', self.on_home, callback_group=cb)  # start homing cycle
-        self.create_service(Trigger, '/cnc/unlock', self.on_unlock, callback_group=cb)  # clear alarm
-        self.create_service(Trigger, '/cnc/stop', self.on_stop, callback_group=cb)  # stop everything
-        self.status_pub = self.create_publisher(String, '/cnc/status', 10)  # JSON status out
-        self.position_pub = self.create_publisher(JointState, '/machine_position', 10)  # position out
-
-        # ---------------- timers ----------------
-        self.create_timer(1.0, self.timer_callback, callback_group=cb)  # 1 Hz "alive" log
-        self.create_timer(0.05, self.process_queue, callback_group=cb)  # 20 Hz: send next queued line
-        if poll_rate > 0.0:  # polling can be switched off with poll_rate_hz:=0
-            self.create_timer(1.0 / poll_rate, self.poll_status, callback_group=cb)  # ask GRBL for status
-        self.create_timer(1.0 / status_rate, self.publish_status, callback_group=cb)  # publish /cnc/status
-
-        self.get_logger().info(f'CNC Manager started for machine "{self.machine_id}".')  # startup message
-
-    # =================================================================
-    # Callbacks for data coming FROM grbl_ros
-    # =================================================================
-    def on_grbl_state(self, msg: State):  # called each time grbl_ros publishes its state
-        with self.lock:  # protect shared variables
-            changed = msg.state_name != self.state_name  # remember if the state changed
-            self.state_name = msg.state_name or 'UNKNOWN'  # store the state name
-            self.state_code = int(msg.state)  # store the state number
-            self.last_state_time = self.get_clock().now()  # remember when we got it
-        if changed:  # only log on changes, otherwise the log gets flooded
-            self.get_logger().info(f'GRBL state: {msg.state_name}')  # log the new state
-            self.publish_status()  # push the new state out right away
-
-    def on_grbl_position(self, msg: Pose):  # called each time grbl_ros publishes the position
-        with self.lock:  # protect shared variables
-            self.position = [msg.position.x, msg.position.y, msg.position.z]  # store x, y, z (metres)
-        js = JointState()  # create the outgoing message
-        js.header.stamp = self.get_clock().now().to_msg()  # timestamp = now
-        js.name = self.joint_names  # one joint per axis
-        js.position = list(self.position)  # joint positions = axis positions in metres
-        self.position_pub.publish(js)  # send it to /machine_position
-
-    # =================================================================
-    # Callbacks for commands coming FROM the rest of ROS
-    # =================================================================
-    def on_send_line(self, msg: String):  # one or more G-code lines arrived on /cnc/send_line
-        for line in msg.data.splitlines():  # a message may contain several lines
-            line = line.split(';')[0].strip()  # remove comments (after ";") and whitespace
-            if line:  # ignore empty lines
-                self.enqueue(line)  # put it in the queue
-
-    def on_send_file(self, msg: String):  # a file path arrived on /cnc/send_file
-        path = msg.data.strip()  # remove whitespace around the path
-        if not path:  # an empty path makes no sense
-            self.get_logger().warn('Empty file path on /cnc/send_file, ignored.')  # tell the user
-            return  # nothing to do
-        if not self.is_idle_for_new_job():  # a file needs the machine for itself
-            self.get_logger().warn(f'Machine busy, file "{path}" rejected.')  # tell the user
-            return  # do not start
-        # NOTE: the path is opened by grbl_ros, so it must exist on the computer running grbl_node
-        goal = SendGcodeFile.Goal()  # create the action goal
-        goal.file_path = path  # put the path into the goal
-        self.send_goal(self.file_client, goal, f'FILE {path}', is_poll=False)  # start streaming
-
-    def on_jog_cmd(self, msg: Twist):  # a jog velocity arrived on /cnc/jog_cmd (m/s like cmd_vel)
-        vx, vy, vz = msg.linear.x, msg.linear.y, msg.linear.z  # velocities per axis in m/s
-        speed = (vx ** 2 + vy ** 2 + vz ** 2) ** 0.5  # total speed in m/s
-        if speed == 0.0:  # zero velocity = stop jogging
-            return  # the last small jog step just finishes (real jog-cancel needs grbl_ros change)
-        with self.lock:  # protect shared variables
-            busy = self.active_goal is not None or self.waiting_for_accept  # something running?
-            busy_with_poll = self.active_is_poll  # is it only a status poll?
-            queued = len(self.queue)  # number of waiting lines
-        if (busy and not busy_with_poll) or queued > 0:  # never mix jogging with a running job
-            return  # drop this jog command, the next one will come soon
-        if self.state_name not in ('IDLE', 'JOG'):  # GRBL only accepts jog in Idle or Jog state
-            self.get_logger().warn(f'Jog ignored, machine is {self.state_name}.', throttle_duration_sec=2.0)  # info
-            return  # do not send
-        feed = min(speed * 1000.0 * 60.0, self.max_jog_feed)  # m/s -> mm/min, limited
-        scale = feed / (speed * 1000.0 * 60.0)  # factor if we had to limit the speed
-        dt = self.jog_period  # length of one jog step in seconds
-        dx = vx * 1000.0 * dt * scale  # distance in mm on X for this step
-        dy = vy * 1000.0 * dt * scale  # distance in mm on Y for this step
-        dz = vz * 1000.0 * dt * scale  # distance in mm on Z for this step
-        cmd = f'$J=G91 G21 X{dx:.3f} Y{dy:.3f} Z{dz:.3f} F{feed:.1f}'  # GRBL jog: relative, millimetres
-        self.enqueue(cmd)  # send it through the normal queue
-
-    def on_home(self, request, response):  # /cnc/home service was called
-        self.enqueue('$H')  # $H = GRBL homing cycle
-        response.success = True  # the request was accepted
-        response.message = 'Homing ($H) queued.'  # text for the caller
-        return response  # send answer back
-
-    def on_unlock(self, request, response):  # /cnc/unlock service was called
-        self.enqueue('$X')  # $X = GRBL kill alarm lock
-        response.success = True  # the request was accepted
-        response.message = 'Unlock ($X) queued.'  # text for the caller
-        return response  # send answer back
-
-    def on_stop(self, request, response):  # /cnc/stop service was called
-        with self.lock:  # protect shared variables
-            dropped = len(self.queue)  # how many lines we throw away
-            self.queue.clear()  # forget every line that was not sent yet
-            goal = self.active_goal  # the goal that runs right now (if any)
-        notes = [f'{dropped} queued line(s) dropped']  # collect what we did for the answer
-        if goal is not None:  # something is running on grbl_ros
-            goal.cancel_goal_async()  # ask grbl_ros to cancel (it rejects until the proposal is done)
-            notes.append('cancel requested (grbl_ros does not support cancel yet)')  # tell the caller
-        if self.use_grbl_stop and self.stop_client.service_is_ready():  # only if enabled and available
-            req = Stop.Request()  # create the service request
-            req.machine_id = self.machine_id  # which machine
-            req.command = 's'  # 's' = disable steppers in grbl_ros
-            self.stop_client.call_async(req)  # fire and forget
-            notes.append('grbl_ros stop service called')  # tell the caller
-        else:  # stop service not used
-            notes.append('NO hardware stop sent - use the E-stop! (see grbl_ros proposal)')  # warn the caller
-        response.success = self.use_grbl_stop  # only "true" if the machine itself was told to stop
-        response.message = '; '.join(notes)  # join all notes into one text
-        self.get_logger().warn(f'STOP: {response.message}')  # log it clearly
-        return response  # send answer back
-
-    # =================================================================
-    # Queue and action handling
-    # =================================================================
-    def enqueue(self, line: str):  # add one G-code line to the queue
-        with self.lock:  # protect shared variables
-            self.queue.append(line)  # append at the end (FIFO)
-        self.get_logger().debug(f'Queued: {line}')  # debug output only
-
-    def is_idle_for_new_job(self) -> bool:  # True if nothing is running or waiting
-        with self.lock:  # protect shared variables
-            busy = (self.active_goal is not None and not self.active_is_poll) or self.waiting_for_accept  # busy?
-            return not busy and len(self.queue) == 0  # idle = not busy and queue empty
-
-    def process_queue(self):  # timer: send the next queued line if nothing else is running
-        with self.lock:  # protect shared variables
-            if self.active_goal is not None or self.waiting_for_accept:  # one goal at a time on the serial port
-                return  # wait for the running one to finish
-            if not self.queue:  # nothing to send
-                return  # done
-            line = self.queue.popleft()  # take the oldest line
-        goal = SendGcodeCmd.Goal()  # create the action goal
-        goal.command = line  # put the G-code into the goal
-        self.send_goal(self.cmd_client, goal, line, is_poll=False)  # send it to grbl_ros
-
-    def poll_status(self):  # timer: ask GRBL for state + position while nothing else runs
-        with self.lock:  # protect shared variables
-            if self.active_goal is not None or self.waiting_for_accept or self.queue:  # busy?
-                return  # while busy, grbl_ros polls by itself (gcodeCallback sends "?")
-        goal = SendGcodeCmd.Goal()  # create the action goal
-        goal.command = POLL_COMMAND  # "?" = status report request
-        self.send_goal(self.cmd_client, goal, POLL_COMMAND, is_poll=True)  # send it to grbl_ros
-
-    def send_goal(self, client, goal, description, is_poll):  # common code to start any action goal
-        if not client.server_is_ready():  # grbl_node not running?
-            if not is_poll:  # do not spam the log for polls
-                self.get_logger().error(f'grbl_ros action server not available, "{description}" dropped.')  # error
-            return  # cannot send
-        with self.lock:  # protect shared variables
-            self.waiting_for_accept = True  # block other goals until accepted/rejected
-            self.active_command = description  # remember what we send
-            self.active_is_poll = is_poll  # remember if it is just a poll
-        if not is_poll:  # only log real commands
-            self.get_logger().info(f'Sending: {description}')  # log what we send
-        future = client.send_goal_async(goal, feedback_callback=self.on_feedback)  # send the goal
-        future.add_done_callback(self.on_goal_response)  # called when grbl_ros accepts or rejects
-
-    def on_goal_response(self, future):  # grbl_ros answered whether it accepts the goal
-        goal_handle = future.result()  # the handle of our goal
-        if goal_handle is None or not goal_handle.accepted:  # rejected or failed
-            with self.lock:  # protect shared variables
-                self.waiting_for_accept = False  # free the queue again
-                self.last_result = f'REJECTED: {self.active_command}'  # remember the failure
-                self.active_command = None  # nothing running
-            self.get_logger().warn(self.last_result)  # log it
-            return  # done
-        with self.lock:  # protect shared variables
-            self.active_goal = goal_handle  # this goal is now running
-            self.waiting_for_accept = False  # accept phase is over
-        result_future = goal_handle.get_result_async()  # ask for the final result
-        result_future.add_done_callback(self.on_result)  # called when the goal is finished
-
-    def on_feedback(self, feedback_msg):  # grbl_ros sends progress while a goal runs
-        with self.lock:  # protect shared variables
-            self.last_feedback = feedback_msg.feedback.status  # store the progress text
-
-    def on_result(self, future):  # the running goal finished
-        wrapped = future.result()  # contains .status and .result
-        success = wrapped is not None and wrapped.result.success  # True if grbl_ros said ok
-        with self.lock:  # protect shared variables
-            command = self.active_command  # what was running
-            was_poll = self.active_is_poll  # was it only a poll?
-            self.active_goal = None  # nothing running any more
-            self.active_command = None  # nothing running any more
-            self.active_is_poll = False  # reset the poll flag
-            self.last_feedback = ''  # clear old progress text
-            if not was_poll:  # polls do not change the last result
-                self.last_result = f'{"OK" if success else "FAILED"}: {command}'  # remember result
-        if was_poll:  # grbl_ros reports "?" as failure because GRBL answers without "ok"
-            return  # that is expected, state/position were published anyway
-        if success:  # command worked
-            self.get_logger().info(f'Done: {command}')  # log success
-        else:  # command failed
-            self.get_logger().error(f'Failed: {command} (check grbl_ros log for the GRBL error)')  # log failure
-
-    # =================================================================
-    # Status output
-    # =================================================================
-    def publish_status(self):  # build and publish /cnc/status as JSON
-        now = self.get_clock().now()  # current ROS time
-        with self.lock:  # protect shared variables
-            if self.last_state_time is None:  # never got a state
-                age = None  # unknown age
-            else:  # got a state at least once
-                age = (now - self.last_state_time).nanoseconds / 1e9  # age in seconds
-            online = age is not None and age < self.state_timeout  # recent state = online
-            status = {  # dictionary that becomes the JSON
-                'machine_id': self.machine_id,  # which machine
-                'online': online,  # do we receive data from grbl_ros?
-                'grbl_node_available': self.cmd_client.server_is_ready(),  # is grbl_node running?
-                'state': self.state_name if online else 'OFFLINE',  # GRBL state or OFFLINE
-                'state_code': self.state_code,  # GRBL state number (see GRBL_STATE_NAMES)
-                'state_age_s': age,  # how old the state is
-                'position_m': dict(zip(('x', 'y', 'z'), self.position)),  # last position in metres
-                'busy': (self.active_goal is not None and not self.active_is_poll)
-                or self.waiting_for_accept,  # True while a real command/file runs
-                'active_command': None if self.active_is_poll else self.active_command,  # what runs now
-                'feedback': self.last_feedback,  # progress text from grbl_ros
-                'queue_length': len(self.queue),  # number of waiting lines
-                'last_result': self.last_result,  # result of the last finished command
-            }  # end of dictionary
-        self.status_pub.publish(String(data=json.dumps(status)))  # publish as JSON text
-
-    def timer_callback(self):  # 1 Hz timer, prints an "alive" message every minute
-        self.counter += 1  # one more second
-        if self.counter % 60 == 0:  # every 60 seconds
-            self.get_logger().info(f'Node is running since {self.counter // 60} minutes')  # alive log
+FEED_HOLD, RESUME, RESET, JOG_CANCEL = ord('!'), ord('~'), 0x18, 0x85
+POLL_PERIOD_S = 0.25    # '?' while no goal runs (4 Hz)
+STATUS_PERIOD_S = 0.2   # /cnc/status (5 Hz)
+TICK_PERIOD_S = 0.1     # status timeout check
+HOLD_WAIT_S = 3.0       # stop waits this long for Hold:0 before it resets anyway
+STATUS_WAIT_S = 1.0     # unlock waits this long for a status that confirms Idle
+AT_TARGET_MM = 0.01     # move_to counts as reached within this distance
+BASE_FRAME = 'base_link'  # grbl_ros publishes base_link -> <id>_machine with MPos
 
 
-def main():  # entry point used by "ros2 run cnc_manager manager_node"
-    rclpy.init()  # start ROS 2
-    node = CncManager()  # create our node
-    executor = MultiThreadedExecutor()  # several threads so action results and timers run in parallel
-    executor.add_node(node)  # let the executor handle our node
-    try:  # catch Ctrl+C
-        executor.spin()  # run until shutdown
-    except KeyboardInterrupt:  # user pressed Ctrl+C
-        pass  # normal exit
-    finally:  # always clean up
-        executor.shutdown()  # stop executor threads
-        node.destroy_node()  # remove the node
-        rclpy.try_shutdown()  # stop ROS 2 if not already stopped
+class CncManager(Node):
+    """Serves /cnc/* and drives grbl_ros (or fake_grbl_node) through /<id>/*."""
+
+    def __init__(self):
+        super().__init__('cnc_manager')
+        p = self.declare_parameter
+        self.machine_id = p('machine_id', 'cnc_001').value
+        self.jog_feed = p('jog_feed_mm_min', 600.0).value
+        self.move_feed = p('move_feed_mm_min', 500.0).value
+        self.probe_max = p('probe_max_mm', 30.0).value
+        self.probe_feed = p('probe_feed_mm_min', 50.0).value
+        self.probe_plate = p('probe_plate_mm', 20.0).value
+        self.limits = tuple(tuple(p(f'{a}_limits_mm', [-100.0, 0.0]).value) for a in 'xyz')
+
+        # self.lock guards the state machine and all fields below; it is notified on every
+        # status so that waiting commands wake up. dispatch_lock = one goal at a time.
+        self.lock = threading.Condition()
+        self.dispatch_lock = threading.Lock()
+        self.sm = StateMachine()
+        self.grbl = ''            # last GRBL state_name, e.g. 'IDLE', 'HOLD:0'
+        self.status_seq = 0       # counts GRBL status messages
+        self.mpos = (0.0, 0.0, 0.0)   # machine position (mm)
+        self.jog_target = None    # end point of the queued jog steps (mm)
+        self.jog_seq = 0          # status count when the last '$J' goal returned
+        self.stopping = False     # a stop sequence is running; nothing else may start
+        self.abort_program = False
+        self.program, self.line, self.line_count = '', 0, 0
+        self.message = ''
+
+        # A: commands (one at a time). B: pause/resume/stop and everything that must keep
+        # running while a command waits: GRBL status, timers, jog, move_to, the action client.
+        group_a = MutuallyExclusiveCallbackGroup()
+        group_b = ReentrantCallbackGroup()
+        grbl = f'/{self.machine_id}/'
+        self.create_subscription(State, grbl + 'state', self.on_grbl_state, 10,
+                                 callback_group=group_b)
+        self.create_subscription(Pose, grbl + 'machine_position', self.on_position, 10,
+                                 callback_group=group_b)
+        self.gcode_client = ActionClient(self, SendGcodeCmd, grbl + 'send_gcode_cmd',
+                                         callback_group=group_b)
+        self.realtime_pub = self.create_publisher(UInt8, grbl + 'realtime_cmd', 10)
+
+        self.status_pub = self.create_publisher(String, '/cnc/status', 10)
+        self.joint_pub = self.create_publisher(JointState, '/joint_states', 10)
+        for name, callback in (('home', self.on_home), ('unlock', self.on_unlock),
+                               ('probe', self.on_probe)):
+            self.create_service(Trigger, '/cnc/' + name, callback, callback_group=group_a)
+        self.create_service(StringCommand, '/cnc/send_gcode', self.on_send_gcode,
+                            callback_group=group_a)
+        self.create_service(StringCommand, '/cnc/start_program', self.on_start_program,
+                            callback_group=group_a)
+        for name, callback in (('pause', self.on_pause), ('resume', self.on_resume),
+                               ('stop', self.on_stop)):
+            self.create_service(Trigger, '/cnc/' + name, callback, callback_group=group_b)
+        # Jog in B: a step that arrives during a long MDI move is refused at once instead of
+        # waiting in the queue of group A and moving the machine later.
+        self.create_subscription(Vector3, '/cnc/jog_step', self.on_jog_step, 10,
+                                 callback_group=group_b)
+        self.move_server = ActionServer(
+            self, MoveTo, '/cnc/move_to', self.on_move_to,
+            cancel_callback=self.on_move_cancel, callback_group=group_b)
+
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+        self.create_timer(POLL_PERIOD_S, self.on_poll, callback_group=group_b)
+        self.create_timer(STATUS_PERIOD_S, self.publish_status, callback_group=group_b)
+        self.create_timer(TICK_PERIOD_S, self.on_tick, callback_group=group_b)
+        self.get_logger().info(f'CNC manager for "{self.machine_id}" started.')
+
+    # ================================================================ helpers
+
+    def realtime_available(self):
+        """Patch P3 is active when someone subscribes to realtime_cmd."""
+        return self.realtime_pub.get_subscription_count() > 0
+
+    def say(self, text, error=False):
+        """Show text in /cnc/status and in the log."""
+        self.message = text
+        # Two call sites on purpose: rclpy refuses to change the severity of one call site.
+        if error:
+            self.get_logger().warn(text)
+        else:
+            self.get_logger().info(text)
+
+    def answer(self, response, success, message):
+        """Fill a Trigger/StringCommand response and report it."""
+        response.success, response.message = success, message
+        self.say(message, error=not success)
+        return response
+
+    def begin(self, command, extra=None):
+        """
+        Check and apply a command atomically; return '' or the reason for refusing it.
+
+        extra() is an additional check (soft limits) that runs under the lock after the state
+        machine allowed the command, so that position and state belong together.
+        """
+        with self.lock:
+            if self.stopping:
+                return 'Stopp läuft'
+            reason = self.sm.check(command, self.realtime_available())
+            if not reason and extra:
+                reason = extra()
+            if not reason:
+                self.sm.apply(command)
+            return reason
+
+    def finish(self, active, ok):
+        """End an activity unless stop, alarm or disconnect has ended it already."""
+        with self.lock:
+            if self.sm.state == active and not self.stopping:
+                self.sm.finished(ok)
+
+    def realtime(self, byte):
+        """Send one realtime byte; it bypasses the dispatcher."""
+        self.realtime_pub.publish(UInt8(data=byte))
+
+    def start_thread(self, target, *args):
+        """Run a long activity outside the executor so group A stays free for refusals."""
+        threading.Thread(target=target, args=args, daemon=True).start()
+
+    # ================================================================ dispatcher
+
+    def send(self, line, on_wait=None, blocking=True):
+        """
+        Send one line to grbl_ros and wait for the goal result; True means 'ok'.
+
+        Only one goal runs at a time. With blocking=False (status poll) it returns None at
+        once when another goal is running. on_wait() is called every 0.2 s while waiting.
+        """
+        if not self.dispatch_lock.acquire(blocking=blocking):
+            return None
+        try:
+            if not self.gcode_client.server_is_ready():
+                return False
+            handle = self.wait(self.gcode_client.send_goal_async(
+                SendGcodeCmd.Goal(command=line)), on_wait)
+            if handle is None or not handle.accepted:
+                return False
+            result = self.wait(handle.get_result_async(), on_wait)
+            return result is not None and result.result.success
+        finally:
+            self.dispatch_lock.release()
+
+    def wait(self, future, on_wait):
+        """
+        Block until an rclpy future is done; its callbacks run on other executor threads.
+
+        Returns None when grbl_ros disappeared or ROS shuts down: the future would never finish
+        and the dispatcher would stay blocked for good.
+        """
+        done = threading.Event()
+        future.add_done_callback(lambda _: done.set())
+        while not done.wait(0.2):
+            if not rclpy.ok() or not self.gcode_client.server_is_ready():
+                return None
+            if on_wait:
+                on_wait()
+        return future.result()
+
+    def settle(self, active, since_seq, on_wait=None):
+        """
+        Wait until a status newer than since_seq reports Idle; waiting continues through HOLD.
+
+        Returns False when stop, an alarm or a disconnect ended the activity.
+        """
+        while True:
+            with self.lock:
+                if self.stopping or self.sm.state not in (active, HOLD):
+                    return False
+                if self.status_seq > since_seq and self.grbl == 'IDLE':
+                    return True
+                self.lock.wait(0.2)
+            if on_wait:
+                on_wait()
+
+    # ================================================================ data from grbl_ros
+
+    def on_grbl_state(self, msg):
+        """Feed the status into the state machine and wake up waiting commands."""
+        with self.lock:
+            before = self.sm.state
+            self.sm.grbl_state(msg.state_name, time.monotonic())
+            self.grbl = msg.state_name.upper()
+            self.status_seq += 1
+            # A jog is over when GRBL is Idle again after the last '$J' was accepted.
+            if self.sm.state == JOG and self.grbl == 'IDLE' and self.status_seq > self.jog_seq:
+                self.sm.finished()
+                self.jog_target = None
+            after = self.sm.state
+            self.lock.notify_all()
+        if after != before and after == ALARM:
+            self.say('GRBL meldet ALARM: unlock oder home', error=True)
+
+    def on_position(self, msg):
+        """Store MPos (mm) and publish it as /joint_states (m)."""
+        p = msg.position
+        with self.lock:
+            self.mpos = (gcode.m_to_mm(p.x), gcode.m_to_mm(p.y), gcode.m_to_mm(p.z))
+        joints = JointState(name=['x', 'y', 'z'], position=[p.x, p.y, p.z])
+        joints.header.stamp = self.get_clock().now().to_msg()
+        self.joint_pub.publish(joints)
+
+    def on_poll(self):
+        """Ask GRBL for a status unless a goal is running (grbl_ros polls during goals)."""
+        self.send('?', blocking=False)
+
+    def on_tick(self):
+        """Apply the status timeout of the state machine."""
+        with self.lock:
+            before = self.sm.state
+            self.sm.tick(time.monotonic())
+            changed = self.sm.state != before
+            if changed:
+                self.lock.notify_all()
+        if changed:
+            self.say('keine Statusmeldung von grbl_ros: DISCONNECTED', error=True)
+
+    def publish_status(self):
+        """Publish /cnc/status as JSON (fields: ARCHITECTURE.md §4)."""
+        with self.lock:
+            status = {
+                'state': self.sm.state,
+                'grbl_state': self.grbl,
+                'homed': self.sm.homed,
+                'mpos': [round(gcode.mm_to_m(v), 6) for v in self.mpos],
+                'program': self.program,
+                'line': self.line,
+                'line_count': self.line_count,
+                'message': self.message,
+                'realtime_available': self.realtime_available(),
+            }
+        self.status_pub.publish(String(data=json.dumps(status)))
+
+    # ================================================================ home, unlock, MDI
+
+    def on_home(self, request, response):
+        """Start homing ($H); it runs in a thread because it can take long."""
+        reason = self.begin('home')
+        if reason:
+            return self.answer(response, False, reason)
+        self.start_thread(self.run_home)
+        return self.answer(response, True, 'Homing gestartet')
+
+    def run_home(self):
+        with self.lock:
+            seq = self.status_seq
+        ok = self.send('$H') and self.settle(HOMING, seq)
+        self.finish(HOMING, ok)
+        if ok:
+            self.send('G90')  # a failed probe can leave G91 active; homing does not reset it
+        self.say('Homing fertig' if ok else 'Homing fehlgeschlagen oder abgebrochen', not ok)
+
+    def on_unlock(self, request, response):
+        """Send $X; the next status decides, because grbl_ros may mis-read the $X reply."""
+        reason = self.begin('unlock')
+        if reason:
+            return self.answer(response, False, reason)
+        self.send('$X')
+        self.send('G90')  # see run_home
+        with self.lock:
+            seq = self.status_seq
+            self.lock.wait_for(lambda: self.status_seq > seq, STATUS_WAIT_S)
+            grbl = self.grbl
+        if grbl != 'IDLE':
+            return self.answer(response, False, f'unlock: GRBL meldet {grbl or "nichts"}')
+        return self.answer(response, True, 'entsperrt (nicht referenziert)')
+
+    def on_send_gcode(self, request, response):
+        """MDI: one filtered line, only in IDLE; answers when the line is done."""
+        line, reason = gcode.filter_mdi(request.data)
+        reason = reason or self.begin('send_gcode')
+        if reason:
+            return self.answer(response, False, reason)
+        with self.lock:
+            seq = self.status_seq
+        ok = self.send(line)
+        settled = ok and self.settle(MDI, seq)
+        self.finish(MDI, ok)
+        if not ok:
+            return self.answer(response, False,
+                               f'error: GRBL hat "{line}" abgelehnt (Details im grbl_ros-Log)')
+        if not settled:
+            return self.answer(response, False, f'"{line}" unterbrochen ({self.sm.state})')
+        return self.answer(response, True, f'ok: {line}')
+
+    # ================================================================ jog
+
+    def on_jog_step(self, msg):
+        """One jog step (m); steps while jogging are queued by GRBL."""
+        step = (gcode.m_to_mm(msg.x), gcode.m_to_mm(msg.y), gcode.m_to_mm(msg.z))
+        try:
+            line = gcode.jog_line(step, self.jog_feed)
+        except ValueError as error:
+            return self.say(f'jog_step abgelehnt: {error}', error=True)
+
+        def within_limits():
+            base = self.jog_target if self.sm.state == JOG and self.jog_target else self.mpos
+            target = limits.step_target(base, step)
+            # Without homing MPos means nothing, so limits only apply when homed.
+            reason = limits.outside(target, self.limits) if self.sm.homed else ''
+            if not reason:
+                # Until '$J' is accepted, no Idle status may end the jog (see on_grbl_state).
+                self.jog_target, self.jog_seq = target, math.inf
+            return reason
+
+        reason = self.begin('jog_step', within_limits)
+        if reason:
+            return self.say(f'jog_step abgelehnt: {reason}', error=True)
+        ok = self.send(line)
+        with self.lock:
+            self.jog_seq = self.status_seq
+        if not ok:
+            self.say(f'Jog von GRBL abgelehnt: {line}', error=True)
+
+    # ================================================================ program
+
+    def on_start_program(self, request, response):
+        """Check the file on the Jetson, then send it line by line in a thread."""
+        path = request.data.strip()
+        reason = ''
+        try:
+            with open(path, encoding='utf-8') as file:
+                lines = gcode.program_lines(file.read())
+        except OSError as error:
+            reason = f'Datei nicht lesbar: {error.strerror}: {path}'
+        except ValueError as error:  # includes UnicodeDecodeError
+            reason = f'{path}: {error}'
+        reason = reason or self.begin('start_program')
+        if reason:
+            return self.answer(response, False, reason)
+        with self.lock:
+            self.program, self.line, self.line_count = path, 0, len(lines)
+            self.abort_program = False
+        self.start_thread(self.run_program, lines)
+        return self.answer(response, True, f'Programm gestartet: {len(lines)} Zeilen')
+
+    def run_program(self, lines):
+        """Send one line, wait until GRBL is Idle again (through HOLD), then the next."""
+        ok, text = True, 'Programm fertig'
+        for number, line in enumerate(lines, 1):
+            with self.lock:
+                if self.abort_program:
+                    ok, text = False, f'Programm nach Zeile {number - 1} abgebrochen'
+                    break
+                if self.sm.state != RUNNING or self.stopping:
+                    return  # stop or alarm report themselves
+                self.line, seq = number, self.status_seq
+            if not self.send(line):
+                ok, text = False, f'Zeile {number} von GRBL abgelehnt: {line}'
+                break
+            if not self.settle(RUNNING, seq):
+                return
+        self.finish(RUNNING, ok)
+        self.say(text, error=not ok)
+
+    # ================================================================ pause, resume, stop
+
+    def on_pause(self, request, response):
+        """Feed hold; the running line or move_to waits in HOLD."""
+        reason = self.begin('pause')
+        if reason:
+            return self.answer(response, False, reason)
+        self.realtime(FEED_HOLD)
+        return self.answer(response, True, 'Pause (Feed-Hold)')
+
+    def on_resume(self, request, response):
+        """Cycle start; back to the state before the pause."""
+        reason = self.begin('resume')
+        if reason:
+            return self.answer(response, False, reason)
+        self.realtime(RESUME)
+        return self.answer(response, True, 'weiter')
+
+    def on_stop(self, request, response):
+        """Stop as in ARCHITECTURE.md §3; without realtime_cmd only the program runner stops."""
+        success, message = self.stop()
+        return self.answer(response, success, message)
+
+    def stop(self):
+        """Run the stop sequence for the current state; return (success, message)."""
+        with self.lock:
+            reason = 'Stopp läuft bereits' if self.stopping else self.sm.check(
+                'stop', self.realtime_available())
+            if reason == REALTIME_MISSING and self.sm.state == RUNNING:
+                # The machine cannot be stopped, but at least no further line is sent.
+                self.abort_program = True
+                reason += '; Programm sendet keine weiteren Zeilen'
+            state = self.sm.state
+            self.stopping = not reason
+        if reason:
+            return False, reason
+        note = ''
+        if state == JOG:
+            self.realtime(JOG_CANCEL)
+        elif state in (MDI, MOVING, RUNNING, HOLD):
+            # Hold first so that the reset happens at standstill and GRBL keeps its position.
+            self.realtime(FEED_HOLD)
+            with self.lock:
+                if not self.lock.wait_for(lambda: self.grbl == 'HOLD:0', HOLD_WAIT_S):
+                    note = ' (Hold:0 nicht erreicht, Reset trotzdem)'
+            self.realtime(RESET)
+        elif state in (HOMING, PROBING):
+            self.realtime(RESET)
+        with self.lock:
+            self.stopping = False
+            if not self.sm.check('stop', True):
+                self.sm.apply('stop')
+            self.jog_target = None
+            self.lock.notify_all()
+            state = self.sm.state
+        return True, f'gestoppt, Zustand {state}{note}'
+
+    # ================================================================ move_to
+
+    def on_move_cancel(self, goal_handle):
+        """Cancel means stop; refuse it when the machine cannot be stopped (no realtime_cmd)."""
+        if not self.realtime_available():
+            return CancelResponse.REJECT
+        self.start_thread(self.stop)
+        return CancelResponse.ACCEPT
+
+    def on_move_to(self, goal_handle):
+        """Move to a pose (any tf frame) in machine coordinates, with soft limits and feedback."""
+        goal = goal_handle.request
+        result = MoveTo.Result()
+        reason, target = '', None
+        try:
+            target = self.to_base_mm(goal.target)
+        except TransformException as error:
+            reason = f'tf: {error}'
+        feed = gcode.mps_to_mm_min(goal.feed) if goal.feed > 0.0 else self.move_feed
+        reason = reason or self.begin('move_to', lambda: limits.outside(target, self.limits))
+        if reason:
+            self.say(f'move_to abgelehnt: {reason}', error=True)
+            goal_handle.abort()
+            result.message = reason
+            return result
+
+        def feedback():
+            with self.lock:
+                mpos = self.mpos
+            fb = MoveTo.Feedback(distance_remaining=gcode.mm_to_m(math.dist(target, mpos)))
+            fb.current.header.frame_id = BASE_FRAME
+            fb.current.header.stamp = self.get_clock().now().to_msg()
+            fb.current.pose.position.x, fb.current.pose.position.y, fb.current.pose.position.z = (
+                gcode.mm_to_m(v) for v in mpos)
+            goal_handle.publish_feedback(fb)
+
+        with self.lock:
+            seq = self.status_seq
+        ok = self.send(gcode.move_line(target, feed, goal.rapid), feedback)
+        settled = ok and self.settle(MOVING, seq, feedback)
+        self.finish(MOVING, ok)
+        with self.lock:
+            missing = math.dist(target, self.mpos)
+            state = self.sm.state
+        if goal_handle.is_cancel_requested:
+            goal_handle.canceled()
+            result.message = 'abgebrochen (stop)'
+        elif settled and missing <= AT_TARGET_MM:
+            goal_handle.succeed()
+            result.success, result.message = True, 'Ziel erreicht'
+        else:
+            goal_handle.abort()
+            result.message = ('GRBL hat die Bewegung abgelehnt' if not ok else
+                              f'nicht am Ziel ({missing:.3f} mm), Zustand {state}')
+        self.say(f'move_to: {result.message}', error=not result.success)
+        return result
+
+    def to_base_mm(self, target):
+        """Transform a PoseStamped to base_link and return (x, y, z) in mm; orientation ignored."""
+        if target.header.frame_id not in ('', BASE_FRAME):
+            target = self.tf_buffer.transform(target, BASE_FRAME, timeout=Duration(seconds=0.5))
+        p = target.pose.position
+        return (gcode.m_to_mm(p.x), gcode.m_to_mm(p.y), gcode.m_to_mm(p.z))
+
+    # ================================================================ probe
+
+    def on_probe(self, request, response):
+        """Probe Z with G38.2 and set the work Z zero to the plate thickness."""
+
+        def within_limits():
+            x, y, z = self.mpos
+            return limits.outside((x, y, z - self.probe_max), self.limits)
+
+        reason = self.begin('probe', within_limits)
+        if reason:
+            return self.answer(response, False, reason)
+        self.start_thread(self.run_probe)
+        return self.answer(response, True, 'Probe gestartet')
+
+    def run_probe(self):
+        probe, restore, set_zero = gcode.probe_lines(
+            self.probe_max, self.probe_feed, self.probe_plate)
+        with self.lock:
+            seq, start_z = self.status_seq, self.mpos[2]
+        # The goal result is not used: grbl_ros may return the [PRB:...] line instead of 'ok'.
+        # Contact = GRBL is Idle again and Z went down; no contact = GRBL alarm.
+        self.send(probe)
+        settled = self.settle(PROBING, seq)
+        self.send(restore)  # refused in ALARM; unlock and home send G90 again
+        with self.lock:
+            moved = self.mpos[2] < start_z - 0.001
+            state = self.sm.state
+        if settled and moved:
+            ok = self.send(set_zero)
+            self.finish(PROBING, ok)
+            if ok:
+                return self.say(f'Probe: Kontakt bei Z={self.mpos[2]:.3f} mm, '
+                                f'Werkstück-Z0 gesetzt ({set_zero})')
+            return self.say(f'Probe: {set_zero} von GRBL abgelehnt', error=True)
+        if settled:
+            self.finish(PROBING, False)
+            return self.say('Probe: GRBL hat die Probe nicht ausgeführt', error=True)
+        if state == ALARM:
+            self.say(f'Probe: kein Kontakt innerhalb {self.probe_max:.1f} mm, ALARM '
+                     '(unlock oder home nötig)', error=True)
 
 
-if __name__ == '__main__':  # file started directly with python3
-    main()  # run main
+def main():
+    rclpy.init()
+    node = CncManager()
+    executor = MultiThreadedExecutor(num_threads=8)  # several commands may wait at once
+    executor.add_node(node)
+    try:
+        executor.spin()
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    main()
