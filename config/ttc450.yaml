@@ -7,9 +7,9 @@ cnc_manager:
 
     # Soft limits in machine coordinates (MPos after homing). GRBL homes to MPos 0 and the
     # work area is negative. Deliberately small box; set it from $130-$132 (travel).
-    x_limits_mm: [-100.0, 0.0]      # prüfen
-    y_limits_mm: [-100.0, 0.0]      # prüfen
-    z_limits_mm: [-40.0, 0.0]       # prüfen
+    x_limits_mm: [0.0, 460]      # prüfen
+    y_limits_mm: [0.0, 460]      # prüfen
+    z_limits_mm: [-80.0, 0.0]       # prüfen
 
     jog_feed_mm_min: 600.0          # prüfen
     move_feed_mm_min: 500.0         # move_to when the goal gives feed = 0; prüfen
