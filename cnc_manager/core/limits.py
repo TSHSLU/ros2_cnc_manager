@@ -8,7 +8,7 @@ sending them. Positions are only meaningful after homing, so callers check `home
 EPS_MM = 1e-6  # absorbs float rounding, so a target exactly on the limit is allowed
 
 
-def outside(point_mm, limits_mm):
+def outside(point_mm: tuple, limits_mm: tuple) -> str:
     """
     Return why a point lies outside the limits, or '' if it is inside.
 
@@ -20,6 +20,6 @@ def outside(point_mm, limits_mm):
     return ''
 
 
-def step_target(base_mm, step_mm):
+def step_target(base_mm: tuple, step_mm: tuple) -> tuple:
     """Return the end point of a relative step."""
     return tuple(b + s for b, s in zip(base_mm, step_mm))

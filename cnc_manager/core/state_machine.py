@@ -59,7 +59,7 @@ class StateMachine:
         self.before_hold = None  # state to return to on resume
         self.last_status = None  # time of the last GRBL status (s)
 
-    def check(self, command, realtime_available):
+    def check(self, command, realtime_available) -> str:
         """Return '' if the command is allowed now, otherwise the reason for the caller."""
         if command in NEEDS_REALTIME and not realtime_available:
             return REALTIME_MISSING

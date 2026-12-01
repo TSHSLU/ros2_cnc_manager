@@ -1,0 +1,219 @@
+<!doctype html>
+<!--
+  CNC web page v1 (ARCHITECTURE.md §8): a thin client of /cnc/* over rosbridge (ws://localhost:9090).
+  Open it as a file on the Jetson. No build, no server. The manager decides what is allowed and
+  answers with a reason, so all buttons stay enabled and every answer goes into the log.
+  ROS stays in SI units; this page converts mm <-> m only for display and input (CLAUDE.md).
+-->
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CNC TTC450</title>
+<script src="roslib.min.js"></script>
+<style>
+  body { font-family: sans-serif; margin: 1rem; max-width: 60rem; color: #222; }
+  h1 { font-size: 1.3rem; margin: 0 0 .8rem; }
+  section { border: 1px solid #ccc; border-radius: 6px; padding: .6rem .8rem; margin-bottom: .8rem; }
+  h2 { font-size: 1rem; margin: 0 0 .5rem; }
+  button { font-size: 1rem; padding: .4rem .8rem; margin: .15rem; cursor: pointer; }
+  input[type=text] { font-size: 1rem; padding: .35rem; width: 28rem; max-width: 100%; font-family: monospace; }
+  table { border-collapse: collapse; }
+  td { padding: .15rem .8rem .15rem 0; }
+  td:first-child { color: #666; }
+  .mono { font-family: monospace; font-size: 1.05rem; }
+  .on { color: #187a2f; font-weight: bold; }
+  .off { color: #b3261e; font-weight: bold; }
+  #stop { background: #b3261e; color: #fff; border: none; font-weight: bold; padding: .5rem 1.6rem; }
+  #rt-warning { color: #b3261e; display: none; }
+  #log { font-family: monospace; font-size: .9rem; max-height: 16rem; overflow-y: auto; margin: 0; padding: 0; list-style: none; }
+  #log li { padding: .1rem 0; border-bottom: 1px solid #eee; }
+  #log .ok { color: #187a2f; }
+  #log .fail { color: #b3261e; }
+</style>
+</head>
+<body>
+<h1>CNC TTC450 · <span id="conn" class="off">getrennt</span></h1>
+
+<section>
+  <h2>Status</h2>
+  <table>
+    <tr><td>Zustand</td><td id="state" class="mono">–</td></tr>
+    <tr><td>GRBL</td><td id="grbl_state" class="mono">–</td></tr>
+    <tr><td>Referenziert</td><td id="homed" class="mono">–</td></tr>
+    <tr><td>Maschinenposition</td><td id="mpos" class="mono">–</td></tr>
+    <tr><td>Programm</td><td id="program" class="mono">–</td></tr>
+    <tr><td>Meldung</td><td id="message" class="mono">–</td></tr>
+  </table>
+  <p id="rt-warning">Pause, Resume und Stop nicht verfügbar (kein realtime_cmd): Not-Halt benutzen.</p>
+</section>
+
+<section>
+  <h2>Maschine</h2>
+  <button id="stop" onclick="trigger('stop')">STOP</button>
+  <button onclick="trigger('pause')">Pause</button>
+  <button onclick="trigger('resume')">Resume</button>
+  <button onclick="trigger('home')">Home</button>
+  <button onclick="trigger('unlock')">Unlock</button>
+  <button onclick="trigger('probe')">Probe Z</button>
+</section>
+
+<section>
+  <h2>Nullpunkt (aktuelle Position = Werkstück-Null G54)</h2>
+  <button onclick="setZero('X')">X = 0</button>
+  <button onclick="setZero('Y')">Y = 0</button>
+  <button onclick="setZero('Z')">Z = 0</button>
+</section>
+
+<section>
+  <h2>Jog</h2>
+  Achse:
+  <label><input type="radio" name="axis" value="x" checked> X</label>
+  <label><input type="radio" name="axis" value="y"> Y</label>
+  <label><input type="radio" name="axis" value="z"> Z</label>
+  &nbsp; Schritt:
+  <label><input type="radio" name="step" value="10"> 10</label>
+  <label><input type="radio" name="step" value="1" checked> 1</label>
+  <label><input type="radio" name="step" value="0.1"> 0.1</label>
+  <label><input type="radio" name="step" value="0.01"> 0.01</label> mm
+  <br>
+  <button onclick="jog(-1)">− Minus</button>
+  <button onclick="jog(1)">+ Plus</button>
+</section>
+
+<section>
+  <h2>MDI (eine Zeile G-Code, mm)</h2>
+  <form onsubmit="sendMdi(); return false;">
+    <input type="text" id="mdi" placeholder="G0 X10 Y10">
+    <button type="submit">Senden</button>
+  </form>
+  <div id="mdi-reply" class="mono"></div>
+</section>
+
+<section>
+  <h2>Programm (Pfad einer Datei auf dem Jetson)</h2>
+  <form onsubmit="startProgram(); return false;">
+    <input type="text" id="path" placeholder="/home/timo/grbl_ros_ws/test_square.nc">
+    <button type="submit">Start</button>
+  </form>
+</section>
+
+<section>
+  <h2>Antworten</h2>
+  <ul id="log"></ul>
+</section>
+
+<script>
+const URL = 'ws://localhost:9090';
+const RECONNECT_MS = 2000;
+const STATUS_STALE_MS = 1500;   // like the manager's own timeout for GRBL status
+
+let ros = null;
+let jogTopic = null;
+let lastStatusTime = 0;
+let lastMessage = null;         // null until the first status: an old message is not news
+
+const el = (id) => document.getElementById(id);
+
+// A new Ros object per attempt: roslib 1.x does not resubscribe after a reconnect by itself.
+function connect() {
+  ros = new ROSLIB.Ros({ url: URL });
+  ros.on('connection', () => {
+    el('conn').textContent = 'verbunden';
+    el('conn').className = 'on';
+    new ROSLIB.Topic({ ros, name: '/cnc/status', messageType: 'std_msgs/String' })
+      .subscribe((msg) => showStatus(JSON.parse(msg.data)));
+    jogTopic = new ROSLIB.Topic({ ros, name: '/cnc/jog_step', messageType: 'geometry_msgs/Vector3' });
+  });
+  ros.on('error', () => {});    // a 'close' always follows; reconnecting happens there
+  ros.on('close', () => {
+    el('conn').textContent = 'getrennt';
+    el('conn').className = 'off';
+    jogTopic = null;
+    setTimeout(connect, RECONNECT_MS);
+  });
+}
+
+function showStatus(s) {
+  lastStatusTime = Date.now();
+  el('state').textContent = s.state;
+  el('grbl_state').textContent = s.grbl_state || '–';
+  el('homed').textContent = s.homed ? 'ja' : 'nein';
+  el('mpos').textContent = s.mpos.map((v, i) => 'XYZ'[i] + ' ' + (v * 1000).toFixed(3)).join('   ') + '  mm';
+  el('program').textContent = s.program ? `${s.program}  (Zeile ${s.line} / ${s.line_count})` : '–';
+  el('message').textContent = s.message || '–';
+  el('rt-warning').style.display = s.realtime_available ? 'none' : 'block';
+  // Jog has no reply (topic); its refusals only reach us as a new status message.
+  if (lastMessage !== null && s.message && s.message !== lastMessage) log(s.message, null);
+  lastMessage = s.message;
+}
+
+// Without fresh status the shown values may be wrong, so say so instead of showing them.
+setInterval(() => {
+  if (ros && ros.isConnected && Date.now() - lastStatusTime > STATUS_STALE_MS) {
+    el('state').textContent = 'keine Daten (läuft cnc_manager?)';
+  }
+}, 500);
+
+// ok: true/false for service replies, null for status messages (no success flag there).
+// The manager puts each reply into the status message too; the same text within 2 s is one
+// entry, and a reply then sets its colour.
+function log(text, ok) {
+  const list = el('log');
+  const first = list.firstChild;
+  if (first && first.dataset.text === text && Date.now() - first.dataset.time < 2000) {
+    if (ok !== null) first.className = ok ? 'ok' : 'fail';
+    return;
+  }
+  const li = document.createElement('li');
+  li.dataset.text = text;
+  li.dataset.time = Date.now();
+  li.className = ok === null ? '' : (ok ? 'ok' : 'fail');
+  li.textContent = new Date().toLocaleTimeString() + '  ' + text;
+  list.insertBefore(li, first);
+}
+
+function call(name, type, request, onReply) {
+  const done = (success, message) => {
+    log(message, success);
+    if (onReply) onReply(success, message);
+  };
+  if (!ros || !ros.isConnected) return done(false, `${name}: keine Verbindung zu rosbridge`);
+  new ROSLIB.Service({ ros, name, serviceType: type }).callService(
+    new ROSLIB.ServiceRequest(request),
+    (r) => done(r.success, r.message || `${name}: ${r.success ? 'ok' : 'fehlgeschlagen'}`),
+    (error) => done(false, `${name}: ${error}`));
+}
+
+function trigger(name) {
+  call('/cnc/' + name, 'std_srvs/Trigger', {});
+}
+
+function setZero(axis) {
+  call('/cnc/send_gcode', 'cnc_interfaces/StringCommand', { data: `G10 L20 P1 ${axis}0` });
+}
+
+function jog(sign) {
+  if (!jogTopic) return log('jog_step: keine Verbindung zu rosbridge', false);
+  const axis = document.querySelector('input[name=axis]:checked').value;
+  const stepMm = parseFloat(document.querySelector('input[name=step]:checked').value);
+  const msg = { x: 0, y: 0, z: 0 };
+  msg[axis] = sign * stepMm / 1000;   // page input in mm, ROS in m
+  jogTopic.publish(new ROSLIB.Message(msg));
+}
+
+function sendMdi() {
+  const line = el('mdi').value;
+  el('mdi-reply').textContent = 'läuft …';
+  call('/cnc/send_gcode', 'cnc_interfaces/StringCommand', { data: line },
+       (success, message) => { el('mdi-reply').textContent = (success ? '✓ ' : '✗ ') + message; });
+}
+
+function startProgram() {
+  call('/cnc/start_program', 'cnc_interfaces/StringCommand', { data: el('path').value });
+}
+
+connect();
+</script>
+</body>
+</html>

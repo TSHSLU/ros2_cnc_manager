@@ -5,11 +5,11 @@ cnc_manager:
   ros__parameters:
     machine_id: cnc_001             # must match machine_id of grbl_ros (config/cnc001.yaml)
 
-    # Soft limits in machine coordinates (MPos after homing). GRBL homes to MPos 0 and the
-    # work area is negative. Deliberately small box; set it from $130-$132 (travel).
-    x_limits_mm: [0.0, 460]      # prüfen
-    y_limits_mm: [0.0, 460]      # prüfen
-    z_limits_mm: [-80.0, 0.0]       # prüfen
+    # Soft limits in machine coordinates (MPos after homing). The TTC450 homes to X/Y 0 and
+    # works in +X/+Y; Z homes to 0 at the top and works downwards. Values tested by Timo.
+    x_limits_mm: [0.0, 460.0]
+    y_limits_mm: [0.0, 460.0]
+    z_limits_mm: [-80.0, 0.0]
 
     jog_feed_mm_min: 600.0          # prüfen
     move_feed_mm_min: 500.0         # move_to when the goal gives feed = 0; prüfen
