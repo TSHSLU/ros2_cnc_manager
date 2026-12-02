@@ -5,9 +5,10 @@ Fake GRBL device: stands in for grbl_ros so cnc_manager can be tested without ha
 It offers the same /<machine_id>/* interfaces as grbl_ros plus realtime_cmd (patch P3), and it
 copies grbl_ros behaviour on purpose, so the manager is tested against what the real driver does:
 - state and position are only published when a '?' is processed (no own status timer),
-- a send_gcode_cmd goal waits only while the state is RUN (it returns on HOLD),
-- '$J=' returns at once, '$H' blocks without status until homing is done,
-- '?', error:N and alarm replies end the goal with success=false.
+- a send_gcode_cmd goal that moves the machine waits through RUN and HOLD and succeeds only
+  when the move ends in IDLE; error:N, alarm and a reset (stop) end it with success=false
+  (grbl_ros patch P4),
+- '$J=' returns at once, '$H' blocks without status until homing is done, '?' never waits.
 Hold is published as HOLD:1 / HOLD:0, like grbl_ros with the P3 handle_state fix.
 """
 
@@ -34,7 +35,7 @@ RAPID_MM_MIN = 1500.0     # G0 speed
 HOME_TIME_S = 2.0         # duration of a simulated homing cycle
 HOLD_DECEL_S = 0.2        # time from HOLD:1 (decelerating) to HOLD:0 (stopped)
 SIM_PERIOD_S = 0.02       # motion simulation step
-FEEDBACK_PERIOD_S = 0.05  # status rate while a goal waits in RUN (grbl_ros polls '?' here)
+FEEDBACK_PERIOD_S = 0.05  # status rate while a goal waits for a move (grbl_ros polls at 20 Hz)
 
 WORD = re.compile(r'([A-Z])([-+]?\d*\.?\d+)')
 
@@ -60,13 +61,14 @@ class FakeGrbl(Node):
         self.rate = 0.0               # speed of the current move (mm/min)
         self.probe_left = None        # remaining travel until probe contact, None = no probing
         self.hold_time = 0.0
+        self.resets = 0               # counts 0x18, so a goal sees a stop during its move
 
         prefix = self.machine_id + '/'
         self.pub_state = self.create_publisher(State, prefix + 'state', 5)
         self.pub_mpos = self.create_publisher(Pose, prefix + 'machine_position', 5)
         self.pub_tf = TransformBroadcaster(self)
 
-        # Goals run one at a time (one serial line); realtime bytes and the simulation must keep
+        # The manager sends one goal at a time; realtime bytes and the simulation must keep
         # running during a goal, so they live in a separate reentrant group (patch P4 idea).
         self.action_server = ActionServer(
             self, SendGcodeCmd, prefix + 'send_gcode_cmd', self.on_goal,
@@ -79,24 +81,32 @@ class FakeGrbl(Node):
 
     # ------------------------------------------------------------ send_gcode_cmd (like grbl_ros)
     def on_goal(self, goal_handle):
-        """Run one line the way grbl_ros gcodeCallback does."""
-        command = goal_handle.request.command
-        reply = self.execute(command.strip().upper())
+        """Run one line the way grbl_ros gcodeCallback does (with patch P4)."""
+        command = goal_handle.request.command.strip().upper()
+        resets = self.resets
+        reply = self.execute(command)
         result = SendGcodeCmd.Result()
-        if reply != 'ok':
-            if command != '?':  # the manager polls at 4 Hz; logging each poll hides the rest
-                self.get_logger().warn(f'[ {command} ] {reply}')
-            goal_handle.abort()
+        if command == '?':  # execute() has published the status; a poll never waits
+            result.success = True
+        elif reply != 'ok':
+            self.get_logger().warn(f'[ {command} ] not done: {reply}')
             result.success = False
-            return result
-        self.publish_status()
-        feedback = SendGcodeCmd.Feedback(status='Running ' + command)
-        while self.state == 'RUN':  # str read is atomic, no lock needed
-            time.sleep(FEEDBACK_PERIOD_S)
+        else:
             self.publish_status()
-            goal_handle.publish_feedback(feedback)
-        goal_handle.succeed()
-        result.success = True
+            moved = False
+            feedback = SendGcodeCmd.Feedback(status='Running ' + command)
+            # str reads are atomic, no lock needed
+            while self.state == 'RUN' or self.state.startswith('HOLD'):
+                moved = True
+                time.sleep(FEEDBACK_PERIOD_S)
+                self.publish_status()
+                goal_handle.publish_feedback(feedback)
+            # A move only counts as done when it ended in Idle and no stop (reset) came between.
+            result.success = not moved or (self.state == 'IDLE' and self.resets == resets)
+        if result.success:
+            goal_handle.succeed()
+        else:
+            goal_handle.abort()
         return result
 
     def execute(self, line):
@@ -223,6 +233,7 @@ class FakeGrbl(Node):
                 if self.state == 'JOG':
                     self.stop('IDLE')
             elif byte == 0x18:
+                self.resets += 1
                 # Reset while steps are generated loses the position -> ALARM (GRBL alarm 3);
                 # an existing alarm stays, a reset from IDLE or HOLD:0 keeps the position.
                 alarm = self.state in ('RUN', 'JOG', 'HOME', 'HOLD:1', 'ALARM')
