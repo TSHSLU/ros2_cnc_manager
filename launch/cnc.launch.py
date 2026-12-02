@@ -2,7 +2,7 @@
 Start the CNC stack: grbl_ros (fake:=false) or fake_grbl_node (fake:=true), cnc_manager, rosbridge.
 
   ros2 launch cnc_manager cnc.launch.py                  # fake:=true is the default (no hardware)
-  ros2 launch cnc_manager cnc.launch.py fake:=false port:=/dev/ttyUSB0
+  ros2 launch cnc_manager cnc.launch.py fake:=false    # port /dev/cnc (udev/99-cnc.rules)
 
 Start it from a terminal in which the workspace is sourced, otherwise rosbridge does not know
 cnc_interfaces/srv/StringCommand.
@@ -30,14 +30,19 @@ def generate_launch_description():
         # Default true: forgetting the argument must never move the real machine.
         DeclareLaunchArgument('fake', default_value='true',
                               description='true = fake_grbl_node, false = grbl_ros on port'),
-        DeclareLaunchArgument('port', default_value='/dev/ttyUSB0',
+        # /dev/cnc comes from udev/99-cnc.rules and stays the same when the CH340 comes back as
+        # ttyUSB1 after an emergency stop.
+        DeclareLaunchArgument('port', default_value='/dev/cnc',
                               description='serial port of the GRBL board (fake:=false only)'),
         Node(package='cnc_manager', executable='fake_grbl_node', name='fake_grbl',
              parameters=[{'machine_id': 'cnc_001'}], output='screen',
              condition=IfCondition(fake)),
+        # grbl_node exits when the port is missing or lost (emergency stop cuts the controller
+        # power); respawn opens it again once the controller is back. Meanwhile the manager
+        # reports DISCONNECTED.
         Node(package='grbl_ros', executable='grbl_node', name='grbl_device',
              parameters=[grbl_config, {'port': LaunchConfiguration('port')}], output='screen',
-             condition=UnlessCondition(fake)),
+             respawn=True, respawn_delay=2.0, condition=UnlessCondition(fake)),
         Node(package='cnc_manager', executable='manager_node', name='cnc_manager',
              parameters=[manager_config], output='screen'),
         # Localhost only (no login). Services in their own thread, so that a long MDI call

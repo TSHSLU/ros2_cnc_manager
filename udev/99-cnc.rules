@@ -1,0 +1,7 @@
+# udev rules for the CNC transfer system (ARCHITECTURE.md §6/§7).
+# Install: sudo cp udev/99-cnc.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger
+
+# GRBL board (TTC450) via CH340 USB-serial: fixed name /dev/cnc, because the kernel number
+# changes (ttyUSB0 -> ttyUSB1) when the controller comes back after an emergency stop while the
+# old port is still open. CH340 chips have no serial number, so this matches any CH340.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", GROUP="dialout", MODE="0660", SYMLINK+="cnc"

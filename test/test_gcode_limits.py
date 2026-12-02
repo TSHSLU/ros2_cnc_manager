@@ -50,12 +50,12 @@ def test_jog_all_axes():
 
 def test_move_feed():
     assert gcode.move_line((-10.0, -20.5, -0.0001), 500.0, rapid=False) == \
-        'G90 G53 G1 X-10.000 Y-20.500 Z0.000 F500.0'
+        'G90 G53 G01 X-10.000 Y-20.500 Z0.000 F500.0'
 
 
 def test_move_rapid_has_no_feed():
     assert gcode.move_line((-10.0, 0.0, -5.0), 500.0, rapid=True) == \
-        'G90 G53 G0 X-10.000 Y0.000 Z-5.000'
+        'G90 G53 G00 X-10.000 Y0.000 Z-5.000'
 
 
 def test_probe_sequence():
