@@ -30,6 +30,7 @@ setup(
         'console_scripts': [
             'manager_node = cnc_manager.manager_node:main',
             'fake_grbl_node = cnc_manager.fake_grbl_node:main',
+            'handwheel_node = cnc_manager.handwheel_node:main',
         ],
     },
 )

@@ -5,3 +5,8 @@
 # changes (ttyUSB0 -> ttyUSB1) when the controller comes back after an emergency stop while the
 # old port is still open. CH340 chips have no serial number, so this matches any CH340.
 SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", GROUP="dialout", MODE="0660", SYMLINK+="cnc"
+
+# Handwheel Contour ShuttleXpress (0b33:0020): read by handwheel_node via evdev. Group input, so
+# the node needs no root. The stable name /dev/input/by-id/...ShuttleXpress...-event-if00 comes
+# from the system rule 60-persistent-input.rules, not from here.
+SUBSYSTEM=="input", ATTRS{idVendor}=="0b33", ATTRS{idProduct}=="0020", GROUP="input", MODE="0660"

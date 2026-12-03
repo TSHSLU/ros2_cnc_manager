@@ -1,0 +1,22 @@
+# handwheel_node parameters for the Contour ShuttleXpress (ARCHITECTURE.md §7).
+# Lengths in mm like ttc450.yaml; the node converts to m for /cnc/jog_step.
+handwheel_node:
+  ros__parameters:
+    # Search pattern instead of a fixed path: the by-id name contains the serial number, so any
+    # Xpress works without a config change. The first match is used.
+    device_glob: /dev/input/by-id/*ShuttleXpress*-event-*
+
+    # Key codes (evtest / handrad.py): buttons 1-5 from left to right.
+    button_x: 260
+    button_y: 261
+    button_z: 262
+    button_step: 263        # cycles through steps_mm
+    button_stop: 264        # /cnc/stop
+
+    steps_mm: [1.0, 0.1, 0.01]   # dial: one click = one step [mm]
+
+    # Shuttle ring: one piece every 50 ms while turned. Must match jog_feed_mm_min in
+    # ttc450.yaml: 600 mm/min = 10 mm/s -> 0.5 mm per 50 ms. Shorter pieces make the motion
+    # stutter (GRBL runs dry between pieces); longer ones only fill GRBL's queue, which the
+    # jog cancel on release discards anyway.
+    shuttle_step_mm: 0.5

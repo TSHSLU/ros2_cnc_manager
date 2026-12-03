@@ -16,10 +16,12 @@
   <depend>tf2_ros</depend>
   <depend>tf2_geometry_msgs</depend>
   <depend>cnc_interfaces</depend>
+  
 
   <exec_depend>launch_ros</exec_depend>
   <exec_depend>grbl_ros</exec_depend>
   <exec_depend>rosbridge_server</exec_depend>
+  <exec_depend>python3-evdev</exec_depend>
 
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>
