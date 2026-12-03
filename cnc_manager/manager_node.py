@@ -76,6 +76,12 @@ class CncManager(Node):
         self.mpos = (0.0, 0.0, 0.0)   # machine position (mm)
         self.jog_target = None    # end point of the queued jog steps (mm)
         self.jog_seq = 0          # status count when the last '$J' goal returned
+        # Jog steps go to one sender thread through this slot (mm). Steps that arrive while
+        # GRBL is busy add up here instead of each blocking an executor thread: with a full
+        # GRBL planner the 'ok' for '$J' is late, and 20 steps/s from the handwheel ring used to
+        # take all executor threads, so nothing (not even stop) could run any more.
+        self.jog_pending = None
+        self.jog_sending = False  # the sender thread has a '$J' on its way to GRBL
         self.stopping = False     # a stop sequence is running; nothing else may start
         self.abort_program = False
         self.program, self.line, self.line_count = '', 0, 0
@@ -119,6 +125,7 @@ class CncManager(Node):
         self.create_timer(POLL_PERIOD_S, self.on_poll, callback_group=group_b)
         self.create_timer(STATUS_PERIOD_S, self.publish_status, callback_group=group_b)
         self.create_timer(TICK_PERIOD_S, self.on_tick, callback_group=group_b)
+        threading.Thread(target=self.jog_sender, daemon=True).start()
         self.get_logger().info(f'CNC manager for "{self.machine_id}" started.')
 
     # ================================================================ helpers
@@ -341,10 +348,10 @@ class CncManager(Node):
     # ================================================================ jog
 
     def on_jog_step(self, msg):
-        """One jog step (m); steps while jogging are queued by GRBL."""
+        """One jog step (m): check it and hand it to the sender thread; never waits for GRBL."""
         step = (gcode.m_to_mm(msg.x), gcode.m_to_mm(msg.y), gcode.m_to_mm(msg.z))
         try:
-            line = gcode.jog_line(step, self.jog_feed)
+            gcode.jog_line(step, self.jog_feed)
         except ValueError as error:
             return self.say(f'jog_step abgelehnt: {error}', error=True)
 
@@ -354,18 +361,37 @@ class CncManager(Node):
             # Without homing MPos means nothing, so limits only apply when homed.
             reason = limits.outside(target, self.limits) if self.sm.homed else ''
             if not reason:
-                # Until '$J' is accepted, no Idle status may end the jog (see on_grbl_state).
+                # Until the last '$J' is accepted, no Idle status may end the jog.
                 self.jog_target, self.jog_seq = target, math.inf
+                pending = self.jog_pending or (0.0, 0.0, 0.0)
+                self.jog_pending = tuple(a + b for a, b in zip(pending, step))
+                self.lock.notify_all()
             return reason
 
         reason = self.begin('jog_step', within_limits)
         if reason:
-            return self.say(f'jog_step abgelehnt: {reason}', error=True)
-        ok = self.send(line)
-        with self.lock:
-            self.jog_seq = self.status_seq
-        if not ok:
-            self.say(f'Jog von GRBL abgelehnt: {line}', error=True)
+            self.say(f'jog_step abgelehnt: {reason}', error=True)
+
+    def jog_sender(self):
+        """Send the pending jog steps one '$J' at a time (thread, runs for the node's life)."""
+        while rclpy.ok():
+            with self.lock:
+                if not self.lock.wait_for(lambda: self.jog_pending is not None, 1.0):
+                    continue
+                step, self.jog_pending = self.jog_pending, None
+                self.jog_sending = True
+            try:
+                line = gcode.jog_line(step, self.jog_feed)
+            except ValueError:
+                line = None  # steps that arrived together cancelled out (+1 and -1)
+            ok = line is None or self.send(line)
+            with self.lock:
+                self.jog_sending = False
+                if self.jog_pending is None:
+                    self.jog_seq = self.status_seq
+                self.lock.notify_all()
+            if not ok:
+                self.say(f'Jog von GRBL abgelehnt: {line}', error=True)
 
     # ================================================================ program
 
@@ -442,11 +468,20 @@ class CncManager(Node):
                 reason += '; Programm sendet keine weiteren Zeilen'
             state = self.sm.state
             self.stopping = not reason
+            if not reason:
+                self.jog_pending = None  # steps not yet sent are dropped, not sent after stop
         if reason:
             return False, reason
         note = ''
         if state == JOG:
             self.realtime(JOG_CANCEL)
+            # A '$J' already on its way could reach GRBL after the cancel and start a new jog:
+            # wait for it, then cancel once more.
+            with self.lock:
+                in_flight = self.jog_sending
+                self.lock.wait_for(lambda: not self.jog_sending, HOLD_WAIT_S)
+            if in_flight:
+                self.realtime(JOG_CANCEL)
         elif state in (MDI, MOVING, RUNNING, HOLD):
             # Hold first so that the reset happens at standstill and GRBL keeps its position.
             self.realtime(FEED_HOLD)

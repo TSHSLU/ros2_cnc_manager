@@ -45,6 +45,7 @@ class HandwheelNode(Node):
         self.axis = 'x'
         self.step_index = 0
         self.last_dial = None
+        self.report = {}        # REL events of the current device report, by event code
         self.shuttle = 0        # direction of the shuttle ring: -1, 0, +1
         self.dev = None
 
@@ -76,6 +77,7 @@ class HandwheelNode(Node):
                 self.dev.grab()
                 self.get_logger().info(f'Handwheel connected: {paths[0]}')
                 self.last_dial = None   # the dial counter is absolute; a new device starts anew
+                self.report = {}
                 self.publish_state()
                 for ev in self.dev.read_loop():
                     self.on_event(ev)
@@ -91,16 +93,42 @@ class HandwheelNode(Node):
             time.sleep(1.0)
 
     def on_event(self, ev):
-        """Dispatch one input event."""
+        """Collect the events of one device report; act when the report ends (SYN_REPORT)."""
+        # The kernel drops relative events with value 0, so the ring never reports 'back at 0'.
+        # The release only shows as a report that holds nothing but the unchanged dial counter,
+        # which is why reports are evaluated as a whole (see wheel_report()).
         if ev.type == ecodes.EV_KEY and ev.value == 1:           # button pressed
             print('button', ev.code)
             self.button(code=ev.code)
-        elif ev.type == ecodes.EV_REL and ev.code == ecodes.REL_DIAL:
-            print('dial', ev.value)
-            self.dial(ev)
-        elif ev.type == ecodes.EV_REL and ev.code == ecodes.REL_WHEEL:
-            print('wheel', ev.value)
-            self.wheel(ev)
+        elif ev.type == ecodes.EV_REL and ev.code in (ecodes.REL_WHEEL, ecodes.REL_DIAL):
+            self.report[ev.code] = ev.value
+        elif ev.type == ecodes.EV_SYN and ev.code == ecodes.SYN_REPORT and self.report:
+            print('report', self.report)
+            self.wheel_report(self.report.get(ecodes.REL_WHEEL), self.report.get(ecodes.REL_DIAL))
+            self.report = {}
+
+    def wheel_report(self, ring, counter):
+        """
+        Evaluate one report of ring position and dial counter (None = not in the report).
+
+        - ring turned: report with the ring position (and the unchanged counter)
+        - ring released: report with only the unchanged counter
+        - dial turned: report with a changed counter
+        A counter of 0 is dropped by the kernel as well; then a release would be invisible.
+        """
+        if ring is not None:
+            if counter is None:
+                # Without the counter in the report we could not see the release: refuse, and
+                # stop a running jog (the dial was turned to 0 while the ring was held).
+                self.get_logger().warn('Dauer-Jog gesperrt (Zählerstand 0): Rad eine Raste drehen')
+                ring = 0
+            self.wheel(ring)
+        elif counter is not None and counter == self.last_dial:
+            self.wheel(0)
+        elif counter is not None:
+            self.dial(counter)
+        if counter is not None:
+            self.last_dial = counter
 
     def button(self, code):
         """Handle button press events."""
@@ -118,20 +146,19 @@ class HandwheelNode(Node):
             self.call_stop()
         self.publish_state()
 
-    def dial(self, ev):
-        """Handle dial rotation events: one click = one step."""
-        print('dial raw', ev.value)
+    def dial(self, counter):
+        """Handle a turn of the dial: one click = one step."""
+        print('dial raw', counter)
         if self.last_dial is not None and self.shuttle == 0:  # ignored while the ring is held
             # Counter 0..255 with wrap-around → step of -1 / +1
-            step = (ev.value - self.last_dial + 128) % 256 - 128
+            step = (counter - self.last_dial + 128) % 256 - 128
             print('  jog step', step)
             if step != 0:
                 self.send_jog(step * self.STEPS[self.step_index])
-        self.last_dial = ev.value
 
-    def wheel(self, ev):
-        """Handle the shuttle ring: -7..+7, only the direction is used (v1)."""
-        direction = (ev.value > 0) - (ev.value < 0)
+    def wheel(self, position):
+        """Handle the shuttle ring: -7..+7, 0 = released; only the direction is used (v1)."""
+        direction = (position > 0) - (position < 0)
         if direction == self.shuttle:
             return
         released = direction == 0
@@ -178,11 +205,13 @@ class HandwheelNode(Node):
                 self.dev.ungrab()
             except OSError:
                 pass    # already unplugged
+            print('Input device released and node destroyed')
         super().destroy_node()
 
 
 def main(args=None):
     print('Handwheel node starting...')
+
     rclpy.init(args=args)
 
     handwheel_node = HandwheelNode()

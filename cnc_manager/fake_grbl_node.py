@@ -8,7 +8,9 @@ copies grbl_ros behaviour on purpose, so the manager is tested against what the 
 - a send_gcode_cmd goal that moves the machine waits through RUN and HOLD and succeeds only
   when the move ends in IDLE; error:N, alarm and a reset (stop) end it with success=false
   (grbl_ros patch P4),
-- '$J=' returns at once, '$H' blocks without status until homing is done, '?' never waits.
+- '$J=' returns as soon as GRBL accepts it: at once, or, with a full planner, only when a
+  queued jog is done (like GRBL's late 'ok'); '$H' blocks without status until homing is done,
+  '?' never waits.
 Hold is published as HOLD:1 / HOLD:0, like grbl_ros with the P3 handle_state fix.
 """
 
@@ -35,6 +37,7 @@ RAPID_MM_MIN = 1500.0     # G0 speed
 HOME_TIME_S = 2.0         # duration of a simulated homing cycle
 HOLD_DECEL_S = 0.2        # time from HOLD:1 (decelerating) to HOLD:0 (stopped)
 SIM_PERIOD_S = 0.02       # motion simulation step
+PLANNER_BLOCKS = 15       # GRBL planner size: with this many jogs queued, the next 'ok' waits
 FEEDBACK_PERIOD_S = 0.05  # status rate while a goal waits for a move (grbl_ros polls at 20 Hz)
 
 WORD = re.compile(r'([A-Z])([-+]?\d*\.?\d+)')
@@ -116,6 +119,8 @@ class FakeGrbl(Node):
             return self.status_report()
         if line == '$H':
             return self.home()
+        if line.startswith('$J='):
+            self.wait_for_planner(line)
         with self.lock:
             if line == '$X':
                 if self.state == 'ALARM':
@@ -130,6 +135,18 @@ class FakeGrbl(Node):
             if self.state != 'IDLE':
                 return 'error:8'  # simplification: real GRBL would buffer the line
             return self.gcode(line)
+
+    def wait_for_planner(self, line):
+        """Delay a '$J' while the planner is full, like GRBL holding back its 'ok'."""
+        # The fake merges jogs into one target, so "full" is estimated from the remaining
+        # travel: PLANNER_BLOCKS segments of this jog's length.
+        segment = math.hypot(*(float(v) for k, v in WORD.findall(line) if k in 'XYZ'))
+        while True:
+            with self.lock:
+                if (self.state != 'JOG' or self.target is None
+                        or math.dist(self.target, self.pos) < PLANNER_BLOCKS * segment):
+                    return
+            time.sleep(SIM_PERIOD_S)
 
     def home(self):
         """Block like '$H' on the real machine; a reset during homing ends in ALARM."""
