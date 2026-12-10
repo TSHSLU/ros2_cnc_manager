@@ -17,4 +17,4 @@ cnc_manager:
     # Probe: G91 G38.2 Z-<probe_max_mm> F<probe_feed_mm_min>, then G10 L20 P1 Z<probe_plate_mm>
     probe_max_mm: 30.0              # prüfen
     probe_feed_mm_min: 50.0         # prüfen
-    probe_plate_mm: 20.0            # plate thickness; prüfen (measure it)
+    probe_plate_mm: 12            # plate thickness;
