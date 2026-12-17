@@ -1,4 +1,4 @@
-# cnc_manager parameters for the TTC450 Pro (GRBL 1.1h).
+# cnc_manager parameters for the TTC450 Pro (grblHAL on ESP32, GRBL 1.1 protocol).
 # Lengths in mm and feeds in mm/min, like GRBL settings, so they can be compared with `$$`.
 # PRÜFEN vor dem ersten Hardware-Test: alle Werte mit «prüfen» sind Platzhalter.
 cnc_manager:
@@ -6,10 +6,16 @@ cnc_manager:
     machine_id: cnc_001             # must match machine_id of grbl_ros (config/cnc001.yaml)
 
     # Soft limits in machine coordinates (MPos after homing). The TTC450 homes to X/Y 0 and
-    # works in +X/+Y; Z homes to 0 at the top and works downwards. Values tested by Timo.
-    x_limits_mm: [0.0, 460.0]
-    y_limits_mm: [0.0, 460.0]
-    z_limits_mm: [-80.0, 0.0]
+    # works in +X/+Y; Z homes to 0 at the top and works downwards.
+    # Far limit switches measured by Timo (10.12.2026): X 459.9, Y 467.1 mm. The limits stay
+    # 5 mm short of them, so a jog or move_to never reaches a switch (hitting one = alarm, and
+    # homing from a pressed far switch sets the origin at the wrong end, both share one input).
+    # Z: switch not measured; 2 mm inside grblHAL $132 = 80.
+    # grblHAL soft limits ($20=1) should sit between these values and the switches, e.g.
+    # $130=457, $131=464, so they only catch what the manager does not check (MDI, programs).
+    x_limits_mm: [0.0, 455.0]
+    y_limits_mm: [0.0, 462.0]
+    z_limits_mm: [-78.0, 0.0]
 
     jog_feed_mm_min: 600.0          # prüfen
     move_feed_mm_min: 500.0         # move_to when the goal gives feed = 0; prüfen
@@ -17,4 +23,4 @@ cnc_manager:
     # Probe: G91 G38.2 Z-<probe_max_mm> F<probe_feed_mm_min>, then G10 L20 P1 Z<probe_plate_mm>
     probe_max_mm: 30.0              # prüfen
     probe_feed_mm_min: 50.0         # prüfen
-    probe_plate_mm: 12            # plate thickness;
+    probe_plate_mm: 12.0            # plate thickness;

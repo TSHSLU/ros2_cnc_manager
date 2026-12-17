@@ -89,42 +89,76 @@ class CncManager(Node):
 
         # A: commands (one at a time). B: pause/resume/stop and everything that must keep
         # running while a command waits: GRBL status, timers, jog, move_to, the action client.
+        # Serialize command services, while keeping state updates and control
+        # callbacks responsive during long-running commands.
         group_a = MutuallyExclusiveCallbackGroup()
         group_b = ReentrantCallbackGroup()
         grbl = f'/{self.machine_id}/'
-        self.create_subscription(State, grbl + 'state', self.on_grbl_state, 10,
+
+        # Track the controller's state and reported machine position.
+        self.create_subscription(State, 
+                                 grbl + 'state',
+                                 self.on_grbl_state,
+                                 10,
                                  callback_group=group_b)
-        self.create_subscription(Pose, grbl + 'machine_position', self.on_position, 10,
-                                 callback_group=group_b)
+
+        self.create_subscription(
+            Pose,
+            grbl + 'machine_position',
+            self.on_position,
+            10,
+            callback_group=group_b,
+        )
+
+        # Send G-code actions and real-time controller commands.
         self.gcode_client = ActionClient(self, SendGcodeCmd, grbl + 'send_gcode_cmd',
                                          callback_group=group_b)
         self.realtime_pub = self.create_publisher(UInt8, grbl + 'realtime_cmd', 10)
 
+        # Publish manager status and joint state for other ROS nodes.
         self.status_pub = self.create_publisher(String, '/cnc/status', 10)
         self.joint_pub = self.create_publisher(JointState, '/joint_states', 10)
-        for name, callback in (('home', self.on_home), ('unlock', self.on_unlock),
-                               ('probe', self.on_probe)):
-            self.create_service(Trigger, '/cnc/' + name, callback, callback_group=group_a)
-        self.create_service(StringCommand, '/cnc/send_gcode', self.on_send_gcode,
-                            callback_group=group_a)
-        self.create_service(StringCommand, '/cnc/start_program', self.on_start_program,
-                            callback_group=group_a)
-        for name, callback in (('pause', self.on_pause), ('resume', self.on_resume),
-                               ('stop', self.on_stop)):
-            self.create_service(Trigger, '/cnc/' + name, callback, callback_group=group_b)
-        # Jog in B: a step that arrives during a long MDI move is refused at once instead of
-        # waiting in the queue of group A and moving the machine later.
-        self.create_subscription(Vector3, '/cnc/jog_step', self.on_jog_step, 10,
-                                 callback_group=group_b)
-        self.move_server = ActionServer(
-            self, MoveTo, '/cnc/move_to', self.on_move_to,
-            cancel_callback=self.on_move_cancel, callback_group=group_b)
 
+        # Commands, group A: one at a time.
+        self.create_service(Trigger, '/cnc/home', self.on_home, callback_group=group_a)
+        self.create_service(Trigger, '/cnc/unlock', self.on_unlock, callback_group=group_a)
+        self.create_service(Trigger, '/cnc/probe', self.on_probe, callback_group=group_a)
+        self.create_service(StringCommand, '/cnc/send_gcode', self.on_send_gcode, callback_group=group_a)
+        self.create_service(StringCommand, '/cnc/start_program', self.on_start_program, callback_group=group_a)
+
+        # Pause, resume and stop, group B: they must get through while a command runs.
+        self.create_service(Trigger, '/cnc/pause', self.on_pause, callback_group=group_b)
+        self.create_service(Trigger, '/cnc/resume', self.on_resume, callback_group=group_b)
+        self.create_service(Trigger, '/cnc/stop', self.on_stop, callback_group=group_b)
+
+        # Handle jog requests in the responsive group so they are not queued
+        # behind a long-running command.
+        self.create_subscription(
+            Vector3,
+            '/cnc/jog_step',
+            self.on_jog_step,
+            10,
+            callback_group=group_b,
+        )
+
+        # Accept move-to goals and route cancellation requests to the handler.
+        self.move_server = ActionServer(
+            self,
+            MoveTo,
+            '/cnc/move_to',
+            self.on_move_to,
+            cancel_callback=self.on_move_cancel,
+            callback_group=group_b,
+        )
+
+        # Set up transform lookup and periodic controller/status processing.
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.create_timer(POLL_PERIOD_S, self.on_poll, callback_group=group_b)
         self.create_timer(STATUS_PERIOD_S, self.publish_status, callback_group=group_b)
         self.create_timer(TICK_PERIOD_S, self.on_tick, callback_group=group_b)
+
+        # Send accumulated jog steps from a dedicated background thread.
         threading.Thread(target=self.jog_sender, daemon=True).start()
         self.get_logger().info(f'CNC manager for "{self.machine_id}" started.')
 
@@ -165,6 +199,11 @@ class CncManager(Node):
             if not reason:
                 self.sm.apply(command)
             return reason
+
+    def interrupted(self, active):
+        """Tell whether stop, alarm or disconnect has ended the activity (they report it)."""
+        with self.lock:
+            return self.sm.state != active or self.stopping
 
     def finish(self, active, ok):
         """End an activity unless stop, alarm or disconnect has ended it already."""
@@ -337,8 +376,10 @@ class CncManager(Node):
             seq = self.status_seq
         ok = self.send(line)
         settled = ok and self.settle(MDI, seq)
+        # A stopped line ends as a failed goal too (reset); it was not refused.
+        stopped = not ok and self.interrupted(MDI)
         self.finish(MDI, ok)
-        if not ok:
+        if not ok and not stopped:
             return self.answer(response, False,
                                f'error: GRBL hat "{line}" abgelehnt (Details im grbl_ros-Log)')
         if not settled:
@@ -427,6 +468,8 @@ class CncManager(Node):
                     return  # stop or alarm report themselves
                 self.line, seq = number, self.status_seq
             if not self.send(line):
+                if self.interrupted(RUNNING):
+                    return  # stopped, not refused: the stop reports itself
                 ok, text = False, f'Zeile {number} von GRBL abgelehnt: {line}'
                 break
             if not self.settle(RUNNING, seq):

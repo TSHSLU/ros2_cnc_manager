@@ -175,7 +175,7 @@ def test_grbl_alarm_from_every_state(state, name):
     assert (m.state, m.homed, m.before_hold) == (ALARM, False, None)
 
 
-@pytest.mark.parametrize('state', [ALARM, IDLE, JOG, MDI, MOVING, RUNNING, HOLD, PROBING])
+@pytest.mark.parametrize('state', [ALARM, IDLE, JOG, MDI, MOVING, RUNNING, HOLD])
 def test_timeout_to_disconnected(state):
     m = machine(state, homed=True)
     m.grbl_state('IDLE' if state != ALARM else 'ALARM', now=10.0)
@@ -192,6 +192,14 @@ def test_no_timeout_while_homing():
     m.apply('home')
     m.tick(now=60.0)
     assert m.state == HOMING
+
+
+def test_no_timeout_while_probing():
+    m = machine(IDLE, homed=True)
+    m.grbl_state('IDLE', now=0.0)
+    m.apply('probe')
+    m.tick(now=60.0)
+    assert (m.state, m.homed) == (PROBING, True)
 
 
 def test_no_timeout_before_first_status():

@@ -110,8 +110,9 @@ class StateMachine:
 
     def tick(self, now):
         """Go to DISCONNECTED when no status came for STATUS_TIMEOUT_S."""
-        # $H blocks grbl_ros without any status, so HOMING has no timeout.
-        if self.state in (DISCONNECTED, HOMING) or self.last_status is None:
+        # $H and G38.2 block grbl_ros without any status: GRBL answers them only when the cycle
+        # is finished, and grbl_ros does not poll while it waits for that answer.
+        if self.state in (DISCONNECTED, HOMING, PROBING) or self.last_status is None:
             return
         if now - self.last_status > STATUS_TIMEOUT_S:
             self.state, self.homed, self.before_hold = DISCONNECTED, False, None
