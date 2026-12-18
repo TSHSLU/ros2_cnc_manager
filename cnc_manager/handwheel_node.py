@@ -14,7 +14,7 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from geometry_msgs.msg import Vector3
 from std_msgs.msg import String
-from std_srvs.srv import Trigger
+from std_srvs.srv import SetBool, Trigger
 from evdev import InputDevice, ecodes
 
 
@@ -23,10 +23,17 @@ class HandwheelNode(Node):
 
     def __init__(self):
         super().__init__('handwheel_node')
+
         # Create publisher for jog step commands
         self.pub = self.create_publisher(Vector3, '/cnc/jog_step', 10)
         self.state_pub = self.create_publisher(String, '/cnc/handwheel', 10)
+
+        # service client
         self.stop_client = self.create_client(Trigger, '/cnc/stop')
+
+        # Create service server for toggling the handwheel state
+        self.handwheel_toggle_srv = self.create_service(
+            SetBool, '/cnc/handwheel_toggle', self.handwheel_toggle)
 
         p = self.declare_parameter
         self.device_glob = p('device_glob', '/dev/input/by-id/*ShuttleXpress*-event-*').value
@@ -44,10 +51,11 @@ class HandwheelNode(Node):
         self.broadcast_period = 0.05  # shuttle timer -> 20 Hz, see shuttle_step_mm in the yaml
         self.axis = 'x'
         self.step_index = 0
-        self.last_dial = None
+        self.last_dial = None   # last dial counter, None = not known yet
         self.report = {}        # REL events of the current device report, by event code
         self.shuttle = 0        # direction of the shuttle ring: -1, 0, +1
-        self.dev = None
+        self.handwheel_enabled = True   # toggle whether dial and ring are active
+        self.dev = None         # device handler
 
         # The shuttle needs a steady stream of pieces; a timer gives it, the device does not
         # (the ring only sends an event when its position changes).
@@ -104,7 +112,9 @@ class HandwheelNode(Node):
             self.report[ev.code] = ev.value
         elif ev.type == ecodes.EV_SYN and ev.code == ecodes.SYN_REPORT and self.report:
             print('report', self.report)
-            self.wheel_report(self.report.get(ecodes.REL_WHEEL), self.report.get(ecodes.REL_DIAL))
+            if self.handwheel_enabled:
+                self.wheel_report(self.report.get(ecodes.REL_WHEEL),
+                                  self.report.get(ecodes.REL_DIAL))
             self.report = {}
 
     def wheel_report(self, ring, counter):
@@ -171,7 +181,7 @@ class HandwheelNode(Node):
 
     def shuttle_tick(self):
         """While the ring is turned, send one piece per tick (timer, 20 Hz)."""
-        if self.shuttle != 0:
+        if self.handwheel_enabled and self.shuttle != 0:
             self.send_jog(self.shuttle * self.shuttle_step)
 
     def send_jog(self, distance):
@@ -192,9 +202,24 @@ class HandwheelNode(Node):
         future.add_done_callback(
             lambda f: self.get_logger().info(f'/cnc/stop: {f.result().message}'))
 
+    def handwheel_toggle(self, request, response):
+        """Switch dial and ring on or off; the stop button always works."""
+        self.handwheel_enabled = request.data
+        self.last_dial = None   # else the first click jumps by everything turned while off
+        if not self.handwheel_enabled and self.shuttle != 0:
+            self.shuttle = 0
+            self.call_stop()    # switched off while the ring is held
+        self.publish_state()
+
+        response.success = True
+        response.message = 'Handwheel enabled' if self.handwheel_enabled else 'Handwheel disabled'
+        self.get_logger().info(response.message)
+        return response
+
     def publish_state(self):
         """Publish the handwheel state for display (JSON like /cnc/status)."""
-        state = {'connected': self.dev is not None, 'axis': self.axis,
+        state = {'connected': self.dev is not None, 'enabled': self.handwheel_enabled,
+                 'axis': self.axis,
                  'step_mm': self.STEPS[self.step_index] * 1000.0, 'shuttle': self.shuttle}
         self.state_pub.publish(String(data=json.dumps(state)))
 

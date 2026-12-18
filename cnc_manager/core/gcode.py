@@ -53,11 +53,12 @@ def probe_lines(max_mm, feed_mm_min, plate_mm):
     Return (probe, restore, set_zero) for the Z probe sequence.
 
     G38.2 does not accept G53, and the work offset is unknown here, so the probe move is relative
-    (G91); 'G90' must follow right away because G91 is modal. set_zero is sent only after contact.
+    (G91); 'G90' must follow right away because G91 is modal. set_zero is sent only after contact;
+    P0 = the active coordinate system (G54-G59).
     """
     return (f'G91 G38.2 Z-{num(max_mm)} F{feed_mm_min:.1f}',
             'G90',
-            f'G10 L20 P1 Z{num(plate_mm)}')
+            f'G10 L20 P0 Z{num(plate_mm)}')
 
 
 def clean_line(text):

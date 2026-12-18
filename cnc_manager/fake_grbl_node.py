@@ -19,7 +19,7 @@ import re
 import threading
 import time
 
-from geometry_msgs.msg import Pose, TransformStamped
+from geometry_msgs.msg import Pose, TransformStamped, Vector3
 from grbl_msgs.action import SendGcodeCmd
 from grbl_msgs.msg import State
 import rclpy
@@ -27,7 +27,8 @@ from rclpy.action import ActionServer
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
-from std_msgs.msg import UInt8
+from rclpy.qos import DurabilityPolicy, QoSProfile
+from std_msgs.msg import String, UInt8
 from tf2_ros import TransformBroadcaster
 
 # Numeric states as grbl_ros uses them (grbl_ros/_logging.py STATE).
@@ -56,7 +57,8 @@ class FakeGrbl(Node):
         self.lock = threading.Lock()
         self.state = 'ALARM'          # like the TTC with homing enabled after power-up
         self.pos = [0.0, 0.0, 0.0]    # machine position (mm)
-        self.wco = [0.0, 0.0, 0.0]    # work coordinate offset, set by G10 L20 P1
+        self.offsets = [[0.0, 0.0, 0.0] for _ in range(6)]    # G54..G59, set by G10 L2 / L20
+        self.wcs = 0                  # active one: 0 = G54 .. 5 = G59
         self.absolute = True          # G90 / G91 modal state
         self.motion = 0               # G0 / G1 modal state
         self.feed = 0.0               # F modal state (mm/min)
@@ -69,6 +71,9 @@ class FakeGrbl(Node):
         prefix = self.machine_id + '/'
         self.pub_state = self.create_publisher(State, prefix + 'state', 5)
         self.pub_mpos = self.create_publisher(Pose, prefix + 'machine_position', 5)
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.pub_wco = self.create_publisher(Vector3, prefix + 'work_offset', latched)
+        self.pub_wcs = self.create_publisher(String, prefix + 'active_wcs', latched)
         self.pub_tf = TransformBroadcaster(self)
 
         # The manager sends one goal at a time; realtime bytes and the simulation must keep
@@ -128,6 +133,9 @@ class FakeGrbl(Node):
                 return 'ok'
             if line.startswith('$J='):
                 return self.jog(line[3:])
+            if line == '$G':
+                self.pub_wcs.publish(String(data=f'G{54 + self.wcs}'))
+                return 'ok'
             if line.startswith('$'):
                 return 'ok'  # $$, $# ... are only answered, they change nothing here
             if self.state == 'ALARM':
@@ -190,11 +198,20 @@ class FakeGrbl(Node):
             self.absolute = True
         if 91.0 in g:
             self.absolute = False
-        if 10.0 in g:  # G10 L20 P1: current position becomes the given work coordinate
+        if any(k == 'M' and float(v) in (0.0, 1.0) for k, v in words):
+            self.state = 'HOLD:0'   # program pause until '~'; on_goal waits through HOLD
+            return 'ok'
+        for code in g:
+            if 54.0 <= code <= 59.0:
+                self.wcs = int(code) - 54
+        if 10.0 in g:
+            # P0 = active system, P1 = G54 ... L2: the offset itself; L20: the offset that makes
+            # the current position the given work coordinate.
+            word = {k: float(v) for k, v in words}
+            offset = self.offsets[int(word['P']) - 1 if word['P'] else self.wcs]
             for i, axis in enumerate('XYZ'):
-                for k, v in words:
-                    if k == axis:
-                        self.wco[i] = self.pos[i] - float(v)
+                if axis in word:
+                    offset[i] = word[axis] if word['L'] == 2 else self.pos[i] - word[axis]
             return 'ok'
         probing = 38.2 in g
         for code in (0.0, 1.0):
@@ -221,7 +238,7 @@ class FakeGrbl(Node):
                 if machine_coords:
                     target[i] = float(v)
                 elif absolute:
-                    target[i] = float(v) + self.wco[i]
+                    target[i] = float(v) + self.offsets[self.wcs][i]
                 else:
                     target[i] = start[i] + float(v)
         return target
@@ -245,12 +262,13 @@ class FakeGrbl(Node):
                     self.stop('IDLE')  # GRBL: feed hold during a jog cancels the jog
             elif byte == ord('~'):
                 if self.state == 'HOLD:0':
-                    self.state = 'RUN'
+                    self.state = 'RUN' if self.target else 'IDLE'   # no target: M0
             elif byte == 0x85:
                 if self.state == 'JOG':
                     self.stop('IDLE')
             elif byte == 0x18:
                 self.resets += 1
+                self.wcs = 0    # a reset selects G54 again
                 # Reset while steps are generated loses the position -> ALARM (GRBL alarm 3);
                 # an existing alarm stays, a reset from IDLE or HOLD:0 keeps the position.
                 alarm = self.state in ('RUN', 'JOG', 'HOME', 'HOLD:1', 'ALARM')
@@ -296,9 +314,10 @@ class FakeGrbl(Node):
             return '<%s|MPos:%.3f,%.3f,%.3f|FS:0,0>' % (self.state.capitalize(), *self.pos)
 
     def publish_status(self):
-        """Publish state, machine position (m) and tf, as grbl_ros parse_status does."""
+        """Publish state, position, work offset (m) and tf, as grbl_ros parse_status does."""
         with self.lock:
             name, pos = self.state, [p / 1000.0 for p in self.pos]
+            x, y, z = (v / 1000.0 for v in self.offsets[self.wcs])
         stamp = self.get_clock().now().to_msg()
         state = State(state_name=name, state=STATE_CODES[name.split(':')[0]])
         state.header.stamp, state.header.frame_id = stamp, self.machine_id
@@ -310,6 +329,7 @@ class FakeGrbl(Node):
         tf.transform.translation.x, tf.transform.translation.y, tf.transform.translation.z = pos
         self.pub_state.publish(state)
         self.pub_mpos.publish(pose)
+        self.pub_wco.publish(Vector3(x=x, y=y, z=z))
         self.pub_tf.sendTransform(tf)
 
 

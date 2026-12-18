@@ -31,6 +31,7 @@ from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallb
 from rclpy.duration import Duration
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile
 from sensor_msgs.msg import JointState
 from std_msgs.msg import String, UInt8
 from std_srvs.srv import Trigger
@@ -39,11 +40,12 @@ from tf2_ros import Buffer, TransformException, TransformListener
 
 from .core import gcode, limits
 from .core.state_machine import (
-    ALARM, HOLD, HOMING, JOG, MDI, MOVING, PROBING, REALTIME_MISSING, RUNNING,
+    ALARM, DISCONNECTED, HOLD, HOMING, IDLE, JOG, MDI, MOVING, PROBING, REALTIME_MISSING, RUNNING,
     StateMachine)
 
 FEED_HOLD, RESUME, RESET, JOG_CANCEL = ord('!'), ord('~'), 0x18, 0x85
 POLL_PERIOD_S = 0.25    # '?' while no goal runs (4 Hz)
+WCS_POLLS = 4           # '$G' with every 4th poll (1 Hz)
 STATUS_PERIOD_S = 0.2   # /cnc/status (5 Hz)
 TICK_PERIOD_S = 0.1     # status timeout check
 HOLD_WAIT_S = 3.0       # stop waits this long for Hold:0 before it resets anyway
@@ -74,6 +76,9 @@ class CncManager(Node):
         self.grbl = ''            # last GRBL state_name, e.g. 'IDLE', 'HOLD:0'
         self.status_seq = 0       # counts GRBL status messages
         self.mpos = (0.0, 0.0, 0.0)   # machine position (mm)
+        self.wco = None           # active work offset (mm), None until GRBL has reported it
+        self.wcs = None           # active coordinate system, 'G54'..'G59', None = unknown
+        self.polls = 0            # counts status polls
         self.jog_target = None    # end point of the queued jog steps (mm)
         self.jog_seq = 0          # status count when the last '$J' goal returned
         # Jog steps go to one sender thread through this slot (mm). Steps that arrive while
@@ -107,6 +112,24 @@ class CncManager(Node):
             grbl + 'machine_position',
             self.on_position,
             10,
+            callback_group=group_b,
+        )
+
+        # Latched like the publishers: GRBL reports the offset only now and then.
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.create_subscription(
+            Vector3,
+            grbl + 'work_offset',
+            self.on_work_offset,
+            latched,
+            callback_group=group_b,
+        )
+
+        self.create_subscription(
+            String,
+            grbl + 'active_wcs',
+            self.on_active_wcs,
+            latched,
             callback_group=group_b,
         )
 
@@ -246,17 +269,25 @@ class CncManager(Node):
         """
         Block until an rclpy future is done; its callbacks run on other executor threads.
 
-        Returns None when grbl_ros disappeared or ROS shuts down: the future would never finish
-        and the dispatcher would stay blocked for good.
+        Returns None when grbl_ros disappeared, was replaced by a new one or ROS shuts down: the
+        future would never finish and the dispatcher would stay blocked for good.
         """
+        drivers = self.drivers()
         done = threading.Event()
         future.add_done_callback(lambda _: done.set())
         while not done.wait(0.2):
             if not rclpy.ok() or not self.gcode_client.server_is_ready():
                 return None
+            if self.drivers() - drivers:
+                return None     # restarted; a crashed node stays 'ready' for some seconds
             if on_wait:
                 on_wait()
         return future.result()
+
+    def drivers(self):
+        """Return the ids of the running grbl_ros nodes (their state publishers)."""
+        return {bytes(info.endpoint_gid) for info in
+                self.get_publishers_info_by_topic(f'/{self.machine_id}/state')}
 
     def settle(self, active, since_seq, on_wait=None):
         """
@@ -268,7 +299,9 @@ class CncManager(Node):
             with self.lock:
                 if self.stopping or self.sm.state not in (active, HOLD):
                     return False
-                if self.status_seq > since_seq and self.grbl == 'IDLE':
+                # Not in HOLD: after a pause between two lines GRBL may still report Idle.
+                if (self.sm.state == active and self.status_seq > since_seq
+                        and self.grbl == 'IDLE'):
                     return True
                 self.lock.wait(0.2)
             if on_wait:
@@ -301,9 +334,24 @@ class CncManager(Node):
         joints.header.stamp = self.get_clock().now().to_msg()
         self.joint_pub.publish(joints)
 
+    def on_work_offset(self, msg):
+        """Store the active work offset (mm); work position = mpos - wco."""
+        with self.lock:
+            self.wco = (gcode.m_to_mm(msg.x), gcode.m_to_mm(msg.y), gcode.m_to_mm(msg.z))
+
+    def on_active_wcs(self, msg):
+        """Store the active coordinate system ('G54'..'G59')."""
+        with self.lock:
+            self.wcs = msg.data
+
     def on_poll(self):
         """Ask GRBL for a status unless a goal is running (grbl_ros polls during goals)."""
         self.send('?', blocking=False)
+        # The status does not name the coordinate system. Asking again and again also catches
+        # changes nobody announces: a program with G55, or a stop (the reset goes back to G54).
+        self.polls += 1
+        if self.polls % WCS_POLLS == 0 and self.sm.state in (IDLE, ALARM):
+            self.send('$G', blocking=False)
 
     def on_tick(self):
         """Apply the status timeout of the state machine."""
@@ -312,6 +360,8 @@ class CncManager(Node):
             self.sm.tick(time.monotonic())
             changed = self.sm.state != before
             if changed:
+                # Both may change while GRBL is away: a reset clears G92 and selects G54.
+                self.wco = self.wcs = None
                 self.lock.notify_all()
         if changed:
             self.say('keine Statusmeldung von grbl_ros: DISCONNECTED', error=True)
@@ -324,6 +374,8 @@ class CncManager(Node):
                 'grbl_state': self.grbl,
                 'homed': self.sm.homed,
                 'mpos': [round(gcode.mm_to_m(v), 6) for v in self.mpos],
+                'wco': self.wco and [round(gcode.mm_to_m(v), 6) for v in self.wco],
+                'wcs': self.wcs,
                 'program': self.program,
                 'line': self.line,
                 'line_count': self.line_count,
@@ -376,6 +428,8 @@ class CncManager(Node):
             seq = self.status_seq
         ok = self.send(line)
         settled = ok and self.settle(MDI, seq)
+        if settled and 'G5' in line.upper():
+            self.send('$G')     # may have selected G54-G59: know it before the answer
         # A stopped line ends as a failed goal too (reset); it was not refused.
         stopped = not ok and self.interrupted(MDI)
         self.finish(MDI, ok)
@@ -464,6 +518,8 @@ class CncManager(Node):
                 if self.abort_program:
                     ok, text = False, f'Programm nach Zeile {number - 1} abgebrochen'
                     break
+                # A pause can fall exactly between two lines: go on after the resume.
+                self.lock.wait_for(lambda: self.sm.state != HOLD or self.stopping)
                 if self.sm.state != RUNNING or self.stopping:
                     return  # stop or alarm report themselves
                 self.line, seq = number, self.status_seq
@@ -525,7 +581,7 @@ class CncManager(Node):
                 self.lock.wait_for(lambda: not self.jog_sending, HOLD_WAIT_S)
             if in_flight:
                 self.realtime(JOG_CANCEL)
-        elif state in (MDI, MOVING, RUNNING, HOLD):
+        elif state in (MDI, MOVING, RUNNING, HOLD, DISCONNECTED):
             # Hold first so that the reset happens at standstill and GRBL keeps its position.
             self.realtime(FEED_HOLD)
             with self.lock:

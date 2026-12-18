@@ -30,7 +30,7 @@ ALLOWED = {
     'probe': {IDLE},
     'pause': {MOVING, RUNNING},
     'resume': {HOLD},
-    'stop': set(STATES) - {DISCONNECTED},
+    'stop': set(STATES),    # also DISCONNECTED: a missing status must not block a stop
 }
 NEEDS_HOMED = {'move_to', 'start_program', 'probe'}
 NEEDS_REALTIME = {'pause', 'resume', 'stop'}
@@ -57,6 +57,8 @@ class StateMachine:
         self.state = DISCONNECTED
         self.homed = False
         self.before_hold = None  # state to return to on resume
+        self.hold_seen = False   # GRBL has reported the current hold
+        self.old_alarm = False   # homing has started, GRBL may still report the alarm before it
         self.last_status = None  # time of the last GRBL status (s)
 
     def check(self, command, realtime_available) -> str:
@@ -75,7 +77,7 @@ class StateMachine:
         if reason:
             raise ValueError(reason)
         if command == 'pause':
-            self.before_hold, self.state = self.state, HOLD
+            self.before_hold, self.state, self.hold_seen = self.state, HOLD, False
         elif command == 'resume':
             self.state, self.before_hold = self.before_hold, None
         elif command == 'stop':
@@ -83,10 +85,11 @@ class StateMachine:
             # leaves the position unknown, so those end in ALARM.
             if self.state in (ALARM, HOMING, PROBING):
                 self.to_alarm()
-            else:
+            elif self.state != DISCONNECTED:    # there the next status decides
                 self.state, self.before_hold = IDLE, None
         else:
             self.state = TARGET[command]
+            self.old_alarm = command == 'home'
 
     def finished(self, ok=True):
         """End the running activity; failed homing ends in ALARM."""
@@ -102,11 +105,24 @@ class StateMachine:
         """Take a GRBL status (state_name of /<id>/state, e.g. 'IDLE' or 'HOLD:0')."""
         self.last_status = now
         grbl = name.split(':')[0].upper()
+        if grbl != 'ALARM':
+            self.old_alarm = False
         if grbl == 'ALARM':
-            self.to_alarm()
+            # A report sent before '$H' reached GRBL is no failure; a real one fails the '$H' too.
+            if not (self.state == HOMING and self.old_alarm):
+                self.to_alarm()
         elif self.state == DISCONNECTED and grbl == 'IDLE':
             # Only Idle/Alarm leave DISCONNECTED; a machine found moving is not ours to take over.
             self.state = IDLE
+        elif grbl == 'HOLD' and self.state in (MDI, MOVING, RUNNING, HOLD):
+            # Also a hold nobody asked for here: M0 in a program, or a button on the machine.
+            if self.state != HOLD:
+                self.before_hold, self.state = self.state, HOLD
+            self.hold_seen = True
+        elif self.state == HOLD and self.hold_seen and grbl in ('RUN', 'IDLE'):
+            # Over without our resume, or a late HOLD report had come after it. Only once the hold
+            # was seen: right after a pause, reports from before it still arrive.
+            self.state, self.before_hold = self.before_hold, None
 
     def tick(self, now):
         """Go to DISCONNECTED when no status came for STATUS_TIMEOUT_S."""
