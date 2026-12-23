@@ -5,29 +5,29 @@ ROS works in SI (m, m/s), GRBL in mm and mm/min; this module is the one place th
 All lines use 3 decimals (GRBL resolution is 0.001 mm).
 """
 
-import builtins
+
 import re
 
 AXES = 'XYZ'
 COMMENT = re.compile(r'\([^)]*\)')
 
 
-def m_to_mm(value:float):
+def m_to_mm(value: float):
     """Convert metres to millimetres."""
     return value * 1000.0
 
 
-def mm_to_m(value:float):
+def mm_to_m(value: float):
     """Convert millimetres to metres."""
     return value / 1000.0
 
 
-def mps_to_mm_min(value:float):
+def mps_to_mm_min(value: float):
     """Convert m/s to mm/min."""
     return value * 60000.0
 
 
-def num(value:float):
+def num(value: float):
     """Format a length in mm for GRBL; +0.0 avoids '-0.000'."""
     return f'{round(value, 3) + 0.0:.3f}'
 
