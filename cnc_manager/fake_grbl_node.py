@@ -30,6 +30,8 @@ from rclpy.qos import DurabilityPolicy, QoSProfile
 from std_msgs.msg import String, UInt8
 from tf2_ros import TransformBroadcaster
 
+from .core.trace import Trace
+
 # Numeric states as grbl_ros uses them (grbl_ros/_logging.py STATE).
 STATE_CODES = {'IDLE': 0, 'RUN': 1, 'HOLD': 2, 'JOG': 3, 'ALARM': 4, 'HOME': 7}
 
@@ -51,6 +53,11 @@ class FakeGrbl(Node):
         self.machine_id = self.declare_parameter('machine_id', 'cnc_001').value
         # Travel of G38.2 until the probe touches; a shorter probe move fails with ALARM.
         self.declare_parameter('probe_contact_mm', 5.0)
+        # Measurement: extra time between T3 and the execution of a line, to validate the trace.
+        self.inject_delay = self.declare_parameter('inject_delay_ms', 0.0).value / 1000.0
+        trace = self.declare_parameter('trace', False).value
+        trace_dir = self.declare_parameter('trace_dir', '.').value
+        self.trace = Trace(trace_dir, 'fake') if trace else None
 
         # The simulation timer, the realtime callback and the action thread all touch this state.
         self.lock = threading.Lock()
@@ -97,7 +104,14 @@ class FakeGrbl(Node):
             result.success = True
             return result
         resets = self.resets
+        if self.trace:
+            goal = bytes(goal_handle.goal_id.uuid).hex()
+            self.trace.add('T3', goal, command, 'poll' if command == '$G' else '')
+        if self.inject_delay:
+            time.sleep(self.inject_delay)
         reply = self.execute(command)
+        if self.trace and reply.startswith(('ok', 'error')):
+            self.trace.add('T4', goal, reply)
         if reply != 'ok':
             self.get_logger().warn(f'[ {command} ] not done: {reply}')
             result.success = False
@@ -253,6 +267,11 @@ class FakeGrbl(Node):
     def on_realtime(self, msg):
         """Handle one realtime byte like GRBL does: no reply, effect at once."""
         byte = msg.data
+        if self.trace:
+            if byte == 0x85:
+                # Position at the stop, like the '?' grbl_ros sends before 0x85 when tracing.
+                self.trace_status('stop')
+            self.trace.add('T3', text=f'0x{byte:02X}')
         with self.lock:
             if byte == ord('!'):
                 if self.state == 'RUN':
@@ -307,8 +326,17 @@ class FakeGrbl(Node):
         self.pos = [p + (t - p) * step / dist for p, t in zip(self.pos, self.target)]
 
     # ------------------------------------------------------------ status output (like grbl_ros)
+    def trace_status(self, note):
+        """Record a '?' and its answer in the format of GRBL, as grbl_ros does."""
+        self.trace.add('T3', text='?', note=note)
+        with self.lock:
+            name, pos = self.state, tuple(self.pos)
+        self.trace.add('status', text='<%s|MPos:%.3f,%.3f,%.3f>' % (name, *pos))
+
     def publish_status(self):
         """Publish state, position, work offset (m) and tf, as grbl_ros parse_status does."""
+        if self.trace:
+            self.trace_status('poll')
         with self.lock:
             name, pos = self.state, [p / 1000.0 for p in self.pos]
             x, y, z = (v / 1000.0 for v in self.offsets[self.wcs])
@@ -337,6 +365,8 @@ def main():
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
+        if node.trace:
+            node.trace.write()
         node.destroy_node()
         rclpy.try_shutdown()
 

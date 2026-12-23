@@ -17,6 +17,7 @@ import json
 import math
 import threading
 import time
+import uuid
 
 from cnc_interfaces.action import MoveTo
 from cnc_interfaces.srv import StringCommand
@@ -35,14 +36,16 @@ from std_msgs.msg import String, UInt8
 from std_srvs.srv import Trigger
 import tf2_geometry_msgs  # noqa: F401  (registers PoseStamped with tf2)
 from tf2_ros import Buffer, TransformException, TransformListener
+from unique_identifier_msgs.msg import UUID
 
 from .core import gcode, limits
 from .core.state_machine import (
     ALARM, DISCONNECTED, HOLD, HOMING, IDLE, JOG, MDI, MOVING, PROBING, REALTIME_MISSING, RUNNING,
     StateMachine)
+from .core.trace import Trace
 
 FEED_HOLD, RESUME, RESET, JOG_CANCEL = ord('!'), ord('~'), 0x18, 0x85
-POLL_PERIOD_S = 0.25    # '?' while no goal runs (4 Hz)
+POLL_PERIOD_S = 0.25    # default of poll_period_s: '?' while no goal runs (4 Hz)
 WCS_POLLS = 4           # '$G' with every 4th poll (1 Hz)
 STATUS_PERIOD_S = 0.2   # /cnc/status (5 Hz)
 TICK_PERIOD_S = 0.1     # status timeout check
@@ -68,11 +71,15 @@ class CncManager(Node):
         self.limits = (tuple(p('x_limits_mm', [0.0, 455.0]).value),
                        tuple(p('y_limits_mm', [0.0, 462.0]).value),
                        tuple(p('z_limits_mm', [-78.0, 0.0]).value))
+        poll_period = p('poll_period_s', POLL_PERIOD_S).value
+        trace, trace_dir = p('trace', False).value, p('trace_dir', '.').value
+        self.trace = Trace(trace_dir, 'manager') if trace else None
 
         # self.lock guards the state machine and all fields below; it is notified on every
         # status so that waiting commands wake up. dispatch_lock = one goal at a time.
         self.lock = threading.Condition()
         self.dispatch_lock = threading.Lock()
+        self.polling = False      # a status poll holds dispatch_lock (for the trace)
         self.sm = StateMachine()
         self.grbl = ''            # last GRBL state_name, e.g. 'IDLE', 'HOLD:0'
         self.status_seq = 0       # counts GRBL status messages
@@ -132,7 +139,7 @@ class CncManager(Node):
 
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
-        self.create_timer(POLL_PERIOD_S, self.on_poll, callback_group=group_b)
+        self.create_timer(poll_period, self.on_poll, callback_group=group_b)
         self.create_timer(STATUS_PERIOD_S, self.publish_status, callback_group=group_b)
         self.create_timer(TICK_PERIOD_S, self.on_tick, callback_group=group_b)
         threading.Thread(target=self.jog_sender, daemon=True).start()
@@ -158,6 +165,11 @@ class CncManager(Node):
         response.success, response.message = success, message
         self.say(message, error=not success)
         return response
+
+    def trace_command(self, command):
+        """Record T1 and whether a status poll holds dispatch_lock at this moment."""
+        if self.trace:
+            self.trace.add('T1', text=command, note='poll' if self.polling else '')
 
     def begin(self, command, extra=None):
         """
@@ -189,6 +201,8 @@ class CncManager(Node):
 
     def realtime(self, byte):
         """Send one realtime byte; it bypasses the dispatcher."""
+        if self.trace:
+            self.trace.add('T2', text=f'0x{byte:02X}')
         self.realtime_pub.publish(UInt8(data=byte))
 
     def start_thread(self, target, *args):
@@ -207,15 +221,24 @@ class CncManager(Node):
         if not self.dispatch_lock.acquire(blocking=blocking):
             return None
         try:
+            self.polling = not blocking
             if not self.gcode_client.server_is_ready():
                 return False
+            goal_uuid = None    # None: rclpy generates one
+            if self.trace:
+                goal_id = uuid.uuid4()
+                goal_uuid = UUID(uuid=list(goal_id.bytes))
+                self.trace.add('T2', goal_id.hex, line, '' if blocking else 'poll')
             handle = self.wait(self.gcode_client.send_goal_async(
-                SendGcodeCmd.Goal(command=line)), on_wait)
+                SendGcodeCmd.Goal(command=line), goal_uuid=goal_uuid), on_wait)
             if handle is None or not handle.accepted:
                 return False
             result = self.wait(handle.get_result_async(), on_wait)
+            if self.trace and result is not None:
+                self.trace.add('T6', goal_id.hex, line, '' if blocking else 'poll')
             return result is not None and result.result.success
         finally:
+            self.polling = False
             self.dispatch_lock.release()
 
     def wait(self, future, on_wait):
@@ -271,6 +294,8 @@ class CncManager(Node):
 
     def on_grbl_state(self, msg):
         """Feed the status into the state machine and wake up waiting commands."""
+        if self.trace:
+            self.trace.add('state_rx', text=msg.state_name)
         with self.lock:
             before = self.sm.state
             self.sm.grbl_state(msg.state_name, time.monotonic())
@@ -288,6 +313,8 @@ class CncManager(Node):
     def on_position(self, msg):
         """Store MPos (mm) and publish it as /joint_states (m)."""
         p = msg.position
+        if self.trace:
+            self.trace.add('position_rx', text=f'{p.x:.6f},{p.y:.6f},{p.z:.6f}')
         with self.lock:
             self.mpos = gcode.point_mm(p)
         joints = JointState(name=['x', 'y', 'z'], position=[p.x, p.y, p.z])
@@ -342,7 +369,10 @@ class CncManager(Node):
                 'message': self.message,
                 'realtime_available': self.realtime_available(),
             }
-        self.status_pub.publish(String(data=json.dumps(status)))
+        data = json.dumps(status)
+        if self.trace:
+            self.trace.add('status_tx', text=self.grbl)
+        self.status_pub.publish(String(data=data))
 
     # ================================================================ home, unlock, MDI
 
@@ -379,6 +409,7 @@ class CncManager(Node):
 
     def on_send_gcode(self, request, response):
         """MDI: one filtered line, only in IDLE; answers when the line is done."""
+        self.trace_command('send_gcode')
         line, reason = gcode.filter_mdi(request.data)
         reason = reason or self.begin('send_gcode')
         if reason:
@@ -400,6 +431,7 @@ class CncManager(Node):
 
     def on_jog_step(self, msg):
         """One jog step (m): check it and hand it to the sender thread; never waits for GRBL."""
+        self.trace_command('jog_step')
         step = gcode.point_mm(msg)
         try:
             gcode.jog_line(step, self.jog_feed)
@@ -509,6 +541,7 @@ class CncManager(Node):
 
     def on_stop(self, request, response):
         """Stop as in ARCHITECTURE.md §3; without realtime_cmd only the program runner stops."""
+        self.trace_command('stop')
         success, message = self.stop()
         return self.answer(response, success, message)
 
@@ -673,6 +706,8 @@ def main():
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
+        if node.trace:
+            node.trace.write()
         node.destroy_node()
         rclpy.try_shutdown()
 
