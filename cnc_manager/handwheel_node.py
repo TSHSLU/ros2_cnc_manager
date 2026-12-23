@@ -54,6 +54,7 @@ class HandwheelNode(Node):
         self.last_dial = None   # last dial counter, None = not known yet
         self.report = {}        # REL events of the current device report, by event code
         self.shuttle = 0        # direction of the shuttle ring: -1, 0, +1
+        self.ring_blocked = False   # stop was pressed with the ring held: wait for its release
         self.handwheel_enabled = True   # toggle whether dial and ring are active
         self.dev = None         # device handler
 
@@ -86,6 +87,7 @@ class HandwheelNode(Node):
                 self.get_logger().info(f'Handwheel connected: {paths[0]}')
                 self.last_dial = None   # the dial counter is absolute; a new device starts anew
                 self.report = {}
+                self.ring_blocked = False
                 self.publish_state()
                 for ev in self.dev.read_loop():
                     self.on_event(ev)
@@ -136,6 +138,7 @@ class HandwheelNode(Node):
         elif counter is not None and counter == self.last_dial:
             self.wheel(0)
         elif counter is not None:
+            self.ring_blocked = False   # no ring position in the report: the ring is released
             self.dial(counter)
         if counter is not None:
             self.last_dial = counter
@@ -153,6 +156,9 @@ class HandwheelNode(Node):
             self.get_logger().info(f'Step size changed to {self.STEPS[self.step_index]}')
         elif action == 'stop':
             self.get_logger().info('Stop button pressed')
+            # Otherwise shuttle_tick() would start a new jog as soon as the stop is done.
+            self.ring_blocked = self.shuttle != 0 or self.ring_blocked
+            self.shuttle = 0
             self.call_stop()
         self.publish_state()
 
@@ -169,6 +175,9 @@ class HandwheelNode(Node):
     def wheel(self, position):
         """Handle the shuttle ring: -7..+7, 0 = released; only the direction is used (v1)."""
         direction = (position > 0) - (position < 0)
+        if self.ring_blocked and direction != 0:
+            return
+        self.ring_blocked = False
         if direction == self.shuttle:
             return
         released = direction == 0
@@ -205,6 +214,7 @@ class HandwheelNode(Node):
     def handwheel_toggle(self, request, response):
         """Switch dial and ring on or off; the stop button always works."""
         self.handwheel_enabled = request.data
+        self.ring_blocked = False   # a release is not seen while switched off
         self.last_dial = None   # else the first click jumps by everything turned while off
         if not self.handwheel_enabled and self.shuttle != 0:
             self.shuttle = 0

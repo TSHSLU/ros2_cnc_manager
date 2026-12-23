@@ -59,14 +59,17 @@ class CncManager(Node):
 
     def __init__(self):
         super().__init__('cnc_manager')
+        # The defaults are the values of config/ttc450.yaml; keep both the same.
         p = self.declare_parameter
         self.machine_id = p('machine_id', 'cnc_001').value
         self.jog_feed = p('jog_feed_mm_min', 600.0).value
         self.move_feed = p('move_feed_mm_min', 500.0).value
         self.probe_max = p('probe_max_mm', 30.0).value
         self.probe_feed = p('probe_feed_mm_min', 50.0).value
-        self.probe_plate = p('probe_plate_mm', 20.0).value
-        self.limits = tuple(tuple(p(f'{a}_limits_mm', [-100.0, 0.0]).value) for a in 'xyz')
+        self.probe_plate = p('probe_plate_mm', 12.0).value
+        self.limits = (tuple(p('x_limits_mm', [0.0, 455.0]).value),
+                       tuple(p('y_limits_mm', [0.0, 462.0]).value),
+                       tuple(p('z_limits_mm', [-78.0, 0.0]).value))
 
         # self.lock guards the state machine and all fields below; it is notified on every
         # status so that waiting commands wake up. dispatch_lock = one goal at a time.
@@ -683,15 +686,19 @@ class CncManager(Node):
             self.probe_max, self.probe_feed, self.probe_plate)
         with self.lock:
             seq, start_z = self.status_seq, self.mpos[2]
-        # The goal result is not used: grbl_ros may return the [PRB:...] line instead of 'ok'.
-        # Contact = GRBL is Idle again and Z went down; no contact = GRBL alarm.
-        self.send(probe)
+        # Contact = the goal succeeded, GRBL is Idle and Z went down; no contact = GRBL alarm.
+        ok = self.send(probe)
+        if not ok and not self.gcode_client.server_is_ready():
+            # No status will come, so settle() would wait for good. The timeout check turns the
+            # state into DISCONNECTED, which clears `homed`.
+            self.finish(PROBING, False)
+            return self.say('Probe: Verbindung zu grbl_ros verloren', error=True)
         settled = self.settle(PROBING, seq)
         self.send(restore)  # refused in ALARM; unlock and home send G90 again
         with self.lock:
             moved = self.mpos[2] < start_z - 0.001
             state = self.sm.state
-        if settled and moved:
+        if ok and settled and moved:
             ok = self.send(set_zero)
             self.finish(PROBING, ok)
             if ok:

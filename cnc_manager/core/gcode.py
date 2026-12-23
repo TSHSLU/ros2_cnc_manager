@@ -5,7 +5,7 @@ ROS works in SI (m, m/s), GRBL in mm and mm/min; this module is the one place th
 All lines use 3 decimals (GRBL resolution is 0.001 mm).
 """
 
-
+import math
 import re
 
 AXES = 'XYZ'
@@ -28,7 +28,9 @@ def mps_to_mm_min(value: float):
 
 
 def num(value: float):
-    """Format a length in mm for GRBL; +0.0 avoids '-0.000'."""
+    """Format a length in mm for GRBL; +0.0 avoids '-0.000'. NaN and infinity are refused."""
+    if not math.isfinite(value):
+        raise ValueError(f'ungültige Länge: {value}')
     return f'{round(value, 3) + 0.0:.3f}'
 
 
@@ -41,11 +43,15 @@ def jog_line(step_mm, feed_mm_min):
 
 
 def move_line(target_mm, feed_mm_min, rapid):
-    """Return the absolute move in machine coordinates (G53) for move_to."""
+    """
+    Return the absolute move in machine coordinates (G53) for move_to.
+
+    G21 (mm) is always sent: after a G20 in a program or MDI, GRBL would read inches.
+    """
     xyz = ' '.join(f'{axis}{num(v)}' for axis, v in zip(AXES, target_mm))
     if rapid:
-        return f'G90 G53 G00 {xyz}'
-    return f'G90 G53 G01 {xyz} F{feed_mm_min:.1f}'
+        return f'G21 G90 G53 G00 {xyz}'
+    return f'G21 G90 G53 G01 {xyz} F{feed_mm_min:.1f}'
 
 
 def probe_lines(max_mm, feed_mm_min, plate_mm):
@@ -54,11 +60,11 @@ def probe_lines(max_mm, feed_mm_min, plate_mm):
 
     G38.2 does not accept G53, and the work offset is unknown here, so the probe move is relative
     (G91); 'G90' must follow right away because G91 is modal. set_zero is sent only after contact;
-    P0 = the active coordinate system (G54-G59).
+    P0 = the active coordinate system (G54-G59). G21: see move_line().
     """
-    return (f'G91 G38.2 Z-{num(max_mm)} F{feed_mm_min:.1f}',
+    return (f'G21 G91 G38.2 Z-{num(max_mm)} F{feed_mm_min:.1f}',
             'G90',
-            f'G10 L20 P0 Z{num(plate_mm)}')
+            f'G21 G10 L20 P0 Z{num(plate_mm)}')
 
 
 def clean_line(text):

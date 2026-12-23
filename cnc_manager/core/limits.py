@@ -15,7 +15,8 @@ def outside(point_mm: tuple, limits_mm: tuple) -> str:
     point_mm is (x, y, z), limits_mm is ((xmin, xmax), (ymin, ymax), (zmin, zmax)).
     """
     for axis, value, (low, high) in zip('XYZ', point_mm, limits_mm):
-        if value < low - EPS_MM or value > high + EPS_MM:
+        # 'not inside' instead of 'below or above', so that NaN is refused too.
+        if not low - EPS_MM <= value <= high + EPS_MM:
             return f'{axis}={value:.3f} mm ausserhalb Soft-Limit [{low:.3f}, {high:.3f}]'
     return ''
 
