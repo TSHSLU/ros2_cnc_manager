@@ -60,7 +60,7 @@ class HandwheelNode(Node):
         # The shuttle needs a steady stream of pieces; a timer gives it, the device does not
         # (the ring only sends an event when its position changes).
         self.timer = self.create_timer(self.broadcast_period, self.shuttle_tick)
-        # Once per second, so that a web page that connects later gets the state within 1 s.
+        # Once per second, so that a GUI that connects later gets the state within 1 s.
         self.create_timer(1.0, self.publish_state)
 
         # read_loop() blocks until the next event, so it runs in its own thread. Inside a

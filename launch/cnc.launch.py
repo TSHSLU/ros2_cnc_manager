@@ -1,20 +1,16 @@
 """
-Start the CNC stack: grbl_ros (fake:=false) or fake_grbl_node (fake:=true), cnc_manager, rosbridge.
+Start the CNC stack: grbl_ros (fake:=false) or fake_grbl_node (fake:=true), cnc_manager, handwheel.
 
   ros2 launch cnc_manager cnc.launch.py                  # fake:=true is the default (no hardware)
   ros2 launch cnc_manager cnc.launch.py fake:=false    # port /dev/cnc (udev/99-cnc.rules)
-
-Start it from a terminal in which the workspace is sourced, otherwise rosbridge does not know
-cnc_interfaces/srv/StringCommand.
 """
 
 import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument
 from launch.conditions import IfCondition, UnlessCondition
-from launch.launch_description_sources import AnyLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
@@ -26,8 +22,6 @@ def generate_launch_description():
     handwheel_config = os.path.join(
         get_package_share_directory('cnc_manager'), 'config', 'handwheel.yaml')
     grbl_config = os.path.join(get_package_share_directory('grbl_ros'), 'config', 'cnc001.yaml')
-    rosbridge = os.path.join(get_package_share_directory('rosbridge_server'), 'launch',
-                             'rosbridge_websocket_launch.xml')
     return LaunchDescription([
         # Default true: forgetting the argument must never move the real machine.
         DeclareLaunchArgument('fake', default_value='true',
@@ -50,12 +44,4 @@ def generate_launch_description():
         # Handwheel (ARCHITECTURE.md §7): also with fake:=true; without the Xpress it only warns.
         Node(package='cnc_manager', executable='handwheel_node', name='handwheel_node',
              parameters=[handwheel_config], output='screen'),
-
-
-        # Localhost only (no login). Services in their own thread, so that a long MDI call
-        # from the web page cannot hold back a stop.
-        IncludeLaunchDescription(AnyLaunchDescriptionSource(rosbridge), launch_arguments={
-            'address': '127.0.0.1', 'port': '9090',
-            'call_services_in_new_thread': 'true',
-            'send_action_goals_in_new_thread': 'true'}.items()),
     ])
