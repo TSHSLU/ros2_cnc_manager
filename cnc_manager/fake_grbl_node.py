@@ -79,7 +79,8 @@ class FakeGrbl(Node):
         # running during a goal, so they live in a separate reentrant group (patch P4 idea).
         self.action_server = ActionServer(
             self, SendGcodeCmd, prefix + 'send_gcode_cmd', self.on_goal,
-            callback_group=MutuallyExclusiveCallbackGroup())
+            callback_group=MutuallyExclusiveCallbackGroup(),
+            result_timeout=10)  # like grbl_ros: kept goals slow down every new one
         realtime_group = ReentrantCallbackGroup()
         self.create_subscription(UInt8, prefix + 'realtime_cmd', self.on_realtime, 10,
                                  callback_group=realtime_group)
