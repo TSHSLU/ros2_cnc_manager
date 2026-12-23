@@ -17,6 +17,11 @@ def m_to_mm(value: float):
     return value * 1000.0
 
 
+def point_mm(point):
+    """Return the x, y, z of a ROS Point or Vector3 (m) as a tuple in mm."""
+    return m_to_mm(point.x), m_to_mm(point.y), m_to_mm(point.z)
+
+
 def mm_to_m(value: float):
     """Convert millimetres to metres."""
     return value / 1000.0

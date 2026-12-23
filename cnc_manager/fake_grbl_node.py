@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 Fake GRBL device: stands in for grbl_ros so cnc_manager can be tested without hardware.
 
@@ -91,12 +90,15 @@ class FakeGrbl(Node):
     def on_goal(self, goal_handle):
         """Run one line the way grbl_ros gcodeCallback does (with patch P4)."""
         command = goal_handle.request.command.strip().upper()
+        result = SendGcodeCmd.Result()
+        if command == '?':      # a poll never waits
+            self.publish_status()
+            goal_handle.succeed()
+            result.success = True
+            return result
         resets = self.resets
         reply = self.execute(command)
-        result = SendGcodeCmd.Result()
-        if command == '?':  # execute() has published the status; a poll never waits
-            result.success = True
-        elif reply != 'ok':
+        if reply != 'ok':
             self.get_logger().warn(f'[ {command} ] not done: {reply}')
             result.success = False
         else:
@@ -118,10 +120,7 @@ class FakeGrbl(Node):
         return result
 
     def execute(self, line):
-        """Return the GRBL reply to one line ('ok', 'error:N', status report or alarm text)."""
-        if line == '?':
-            self.publish_status()
-            return self.status_report()
+        """Return the GRBL reply to one line ('ok', 'error:N' or alarm text)."""
         if line == '$H':
             return self.home()
         if line.startswith('$J='):
@@ -308,11 +307,6 @@ class FakeGrbl(Node):
         self.pos = [p + (t - p) * step / dist for p, t in zip(self.pos, self.target)]
 
     # ------------------------------------------------------------ status output (like grbl_ros)
-    def status_report(self):
-        """Return the GRBL status line, e.g. <Hold:0|MPos:-10.000,0.000,0.000|FS:0,0>."""
-        with self.lock:
-            return '<%s|MPos:%.3f,%.3f,%.3f|FS:0,0>' % (self.state.capitalize(), *self.pos)
-
     def publish_status(self):
         """Publish state, position, work offset (m) and tf, as grbl_ros parse_status does."""
         with self.lock:

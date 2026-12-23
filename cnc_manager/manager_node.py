@@ -1,14 +1,12 @@
-#!/usr/bin/env python3
 """
 CNC manager: the only node that talks to grbl_ros (ARCHITECTURE.md §3 and §5).
 
 It offers /cnc/* in SI units, checks every command against the state machine, builds GRBL lines
 with core/gcode.py and sends them one at a time to /<id>/send_gcode_cmd (dispatcher).
 
-What grbl_ros taught us (docs/PLAN.md log) and how this node copes with it:
-- A goal result does not mean "motion done": a goal returns early on hold, '$J' returns at once,
-  and grbl_ros can mix up replies. So an activity only ends when a status that arrived after the
-  line was sent reports Idle (settle()).
+How grbl_ros behaves and how this node copes with it:
+- A goal result alone does not end an activity ('$J' returns at once, for example). It ends when a
+  status that arrived after the line was sent reports Idle (settle()).
 - State and position are only published when someone sends '?', so the manager polls whenever no
   goal is running.
 - Realtime bytes (pause, resume, stop) go to /<id>/realtime_cmd (patch P3) and never wait for the
@@ -95,96 +93,48 @@ class CncManager(Node):
         self.program, self.line, self.line_count = '', 0, 0
         self.message = ''
 
-        # A: commands (one at a time). B: pause/resume/stop and everything that must keep
-        # running while a command waits: GRBL status, timers, jog, move_to, the action client.
-        # Serialize command services, while keeping state updates and control
-        # callbacks responsive during long-running commands.
+        # Group A: commands, one at a time. Group B: everything that must keep running while a
+        # command waits (GRBL status, timers, jog, move_to, pause/resume/stop).
         group_a = MutuallyExclusiveCallbackGroup()
         group_b = ReentrantCallbackGroup()
+        # Latched like the publishers: GRBL reports the work offset only now and then.
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         grbl = f'/{self.machine_id}/'
 
-        # Track the controller's state and reported machine position.
-        self.create_subscription(State, 
-                                 grbl + 'state',
-                                 self.on_grbl_state,
-                                 10,
-                                 callback_group=group_b)
-
-        self.create_subscription(
-            Pose,
-            grbl + 'machine_position',
-            self.on_position,
-            10,
-            callback_group=group_b,
-        )
-
-        # Latched like the publishers: GRBL reports the offset only now and then.
-        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
-        self.create_subscription(
-            Vector3,
-            grbl + 'work_offset',
-            self.on_work_offset,
-            latched,
-            callback_group=group_b,
-        )
-
-        self.create_subscription(
-            String,
-            grbl + 'active_wcs',
-            self.on_active_wcs,
-            latched,
-            callback_group=group_b,
-        )
-
-        # Send G-code actions and real-time controller commands.
+        # /<id>/*: the driver (grbl_ros or fake_grbl_node)
+        for msg_type, topic, callback, qos in (
+                (State, grbl + 'state', self.on_grbl_state, 10),
+                (Pose, grbl + 'machine_position', self.on_position, 10),
+                (Vector3, grbl + 'work_offset', self.on_work_offset, latched),
+                (String, grbl + 'active_wcs', self.on_active_wcs, latched),
+                (Vector3, '/cnc/jog_step', self.on_jog_step, 10)):
+            self.create_subscription(msg_type, topic, callback, qos, callback_group=group_b)
         self.gcode_client = ActionClient(self, SendGcodeCmd, grbl + 'send_gcode_cmd',
                                          callback_group=group_b)
         self.realtime_pub = self.create_publisher(UInt8, grbl + 'realtime_cmd', 10)
 
-        # Publish manager status and joint state for other ROS nodes.
+        # /cnc/*: the interface for GUI, handwheel and other nodes
         self.status_pub = self.create_publisher(String, '/cnc/status', 10)
         self.joint_pub = self.create_publisher(JointState, '/joint_states', 10)
+        for srv_type, name, callback, group in (
+                (Trigger, 'home', self.on_home, group_a),
+                (Trigger, 'unlock', self.on_unlock, group_a),
+                (Trigger, 'probe', self.on_probe, group_a),
+                (StringCommand, 'send_gcode', self.on_send_gcode, group_a),
+                (StringCommand, 'start_program', self.on_start_program, group_a),
+                (Trigger, 'pause', self.on_pause, group_b),
+                (Trigger, 'resume', self.on_resume, group_b),
+                (Trigger, 'stop', self.on_stop, group_b)):
+            self.create_service(srv_type, '/cnc/' + name, callback, callback_group=group)
+        self.move_server = ActionServer(self, MoveTo, '/cnc/move_to', self.on_move_to,
+                                        cancel_callback=self.on_move_cancel,
+                                        callback_group=group_b)
 
-        # Commands, group A: one at a time.
-        self.create_service(Trigger, '/cnc/home', self.on_home, callback_group=group_a)
-        self.create_service(Trigger, '/cnc/unlock', self.on_unlock, callback_group=group_a)
-        self.create_service(Trigger, '/cnc/probe', self.on_probe, callback_group=group_a)
-        self.create_service(StringCommand, '/cnc/send_gcode', self.on_send_gcode, callback_group=group_a)
-        self.create_service(StringCommand, '/cnc/start_program', self.on_start_program, callback_group=group_a)
-
-        # Pause, resume and stop, group B: they must get through while a command runs.
-        self.create_service(Trigger, '/cnc/pause', self.on_pause, callback_group=group_b)
-        self.create_service(Trigger, '/cnc/resume', self.on_resume, callback_group=group_b)
-        self.create_service(Trigger, '/cnc/stop', self.on_stop, callback_group=group_b)
-
-        # Handle jog requests in the responsive group so they are not queued
-        # behind a long-running command.
-        self.create_subscription(
-            Vector3,
-            '/cnc/jog_step',
-            self.on_jog_step,
-            10,
-            callback_group=group_b,
-        )
-
-        # Accept move-to goals and route cancellation requests to the handler.
-        self.move_server = ActionServer(
-            self,
-            MoveTo,
-            '/cnc/move_to',
-            self.on_move_to,
-            cancel_callback=self.on_move_cancel,
-            callback_group=group_b,
-        )
-
-        # Set up transform lookup and periodic controller/status processing.
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.create_timer(POLL_PERIOD_S, self.on_poll, callback_group=group_b)
         self.create_timer(STATUS_PERIOD_S, self.publish_status, callback_group=group_b)
         self.create_timer(TICK_PERIOD_S, self.on_tick, callback_group=group_b)
-
-        # Send accumulated jog steps from a dedicated background thread.
         threading.Thread(target=self.jog_sender, daemon=True).start()
         self.get_logger().info(f'CNC manager for "{self.machine_id}" started.')
 
@@ -310,6 +260,13 @@ class CncManager(Node):
             if on_wait:
                 on_wait()
 
+    def run_line(self, active, line, on_wait=None):
+        """Send a line and wait until its motion is over; return (accepted, completed)."""
+        with self.lock:
+            seq = self.status_seq
+        accepted = self.send(line, on_wait)
+        return accepted, accepted and self.settle(active, seq, on_wait)
+
     # ================================================================ data from grbl_ros
 
     def on_grbl_state(self, msg):
@@ -332,7 +289,7 @@ class CncManager(Node):
         """Store MPos (mm) and publish it as /joint_states (m)."""
         p = msg.position
         with self.lock:
-            self.mpos = (gcode.m_to_mm(p.x), gcode.m_to_mm(p.y), gcode.m_to_mm(p.z))
+            self.mpos = gcode.point_mm(p)
         joints = JointState(name=['x', 'y', 'z'], position=[p.x, p.y, p.z])
         joints.header.stamp = self.get_clock().now().to_msg()
         self.joint_pub.publish(joints)
@@ -340,7 +297,7 @@ class CncManager(Node):
     def on_work_offset(self, msg):
         """Store the active work offset (mm); work position = mpos - wco."""
         with self.lock:
-            self.wco = (gcode.m_to_mm(msg.x), gcode.m_to_mm(msg.y), gcode.m_to_mm(msg.z))
+            self.wco = gcode.point_mm(msg)
 
     def on_active_wcs(self, msg):
         """Store the active coordinate system ('G54'..'G59')."""
@@ -398,16 +355,15 @@ class CncManager(Node):
         return self.answer(response, True, 'Homing gestartet')
 
     def run_home(self):
-        with self.lock:
-            seq = self.status_seq
-        ok = self.send('$H') and self.settle(HOMING, seq)
+        """Home and wait until GRBL is Idle (thread)."""
+        _, ok = self.run_line(HOMING, '$H')
         self.finish(HOMING, ok)
         if ok:
             self.send('G90')  # a failed probe can leave G91 active; homing does not reset it
         self.say('Homing fertig' if ok else 'Homing fehlgeschlagen oder abgebrochen', not ok)
 
     def on_unlock(self, request, response):
-        """Send $X; the next status decides, because grbl_ros may mis-read the $X reply."""
+        """Send $X; the next status decides, not the reply to $X."""
         reason = self.begin('unlock')
         if reason:
             return self.answer(response, False, reason)
@@ -427,10 +383,7 @@ class CncManager(Node):
         reason = reason or self.begin('send_gcode')
         if reason:
             return self.answer(response, False, reason)
-        with self.lock:
-            seq = self.status_seq
-        ok = self.send(line)
-        settled = ok and self.settle(MDI, seq)
+        ok, settled = self.run_line(MDI, line)
         if settled and 'G5' in line.upper():
             self.send('$G')     # may have selected G54-G59: know it before the answer
         # A stopped line ends as a failed goal too (reset); it was not refused.
@@ -447,7 +400,7 @@ class CncManager(Node):
 
     def on_jog_step(self, msg):
         """One jog step (m): check it and hand it to the sender thread; never waits for GRBL."""
-        step = (gcode.m_to_mm(msg.x), gcode.m_to_mm(msg.y), gcode.m_to_mm(msg.z))
+        step = gcode.point_mm(msg)
         try:
             gcode.jog_line(step, self.jog_feed)
         except ValueError as error:
@@ -461,8 +414,7 @@ class CncManager(Node):
             if not reason:
                 # Until the last '$J' is accepted, no Idle status may end the jog.
                 self.jog_target, self.jog_seq = target, math.inf
-                pending = self.jog_pending or (0.0, 0.0, 0.0)
-                self.jog_pending = tuple(a + b for a, b in zip(pending, step))
+                self.jog_pending = limits.step_target(self.jog_pending or (0.0, 0.0, 0.0), step)
                 self.lock.notify_all()
             return reason
 
@@ -525,13 +477,14 @@ class CncManager(Node):
                 self.lock.wait_for(lambda: self.sm.state != HOLD or self.stopping)
                 if self.sm.state != RUNNING or self.stopping:
                     return  # stop or alarm report themselves
-                self.line, seq = number, self.status_seq
-            if not self.send(line):
+                self.line = number
+            ok, settled = self.run_line(RUNNING, line)
+            if not ok:
                 if self.interrupted(RUNNING):
                     return  # stopped, not refused: the stop reports itself
-                ok, text = False, f'Zeile {number} von GRBL abgelehnt: {line}'
+                text = f'Zeile {number} von GRBL abgelehnt: {line}'
                 break
-            if not self.settle(RUNNING, seq):
+            if not settled:
                 return
         self.finish(RUNNING, ok)
         self.say(text, error=not ok)
@@ -638,10 +591,7 @@ class CncManager(Node):
                 gcode.mm_to_m(v) for v in mpos)
             goal_handle.publish_feedback(fb)
 
-        with self.lock:
-            seq = self.status_seq
-        ok = self.send(gcode.move_line(target, feed, goal.rapid), feedback)
-        settled = ok and self.settle(MOVING, seq, feedback)
+        ok, settled = self.run_line(MOVING, gcode.move_line(target, feed, goal.rapid), feedback)
         self.finish(MOVING, ok)
         with self.lock:
             missing = math.dist(target, self.mpos)
@@ -663,8 +613,7 @@ class CncManager(Node):
         """Transform a PoseStamped to base_link and return (x, y, z) in mm; orientation ignored."""
         if target.header.frame_id not in ('', BASE_FRAME):
             target = self.tf_buffer.transform(target, BASE_FRAME, timeout=Duration(seconds=0.5))
-        p = target.pose.position
-        return (gcode.m_to_mm(p.x), gcode.m_to_mm(p.y), gcode.m_to_mm(p.z))
+        return gcode.point_mm(target.pose.position)
 
     # ================================================================ probe
 
@@ -682,6 +631,7 @@ class CncManager(Node):
         return self.answer(response, True, 'Probe gestartet')
 
     def run_probe(self):
+        """Probe down and set the work Z zero after contact (thread)."""
         probe, restore, set_zero = gcode.probe_lines(
             self.probe_max, self.probe_feed, self.probe_plate)
         with self.lock:

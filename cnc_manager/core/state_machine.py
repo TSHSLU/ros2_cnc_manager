@@ -126,8 +126,8 @@ class StateMachine:
 
     def tick(self, now):
         """Go to DISCONNECTED when no status came for STATUS_TIMEOUT_S."""
-        # $H and G38.2 block grbl_ros without any status: GRBL answers them only when the cycle
-        # is finished, and grbl_ros does not poll while it waits for that answer.
+        # During $H and G38.2 GRBL answers only when the cycle is finished, so a gap between two
+        # status reports is normal there and must not count as a lost connection.
         if self.state in (DISCONNECTED, HOMING, PROBING) or self.last_status is None:
             return
         if now - self.last_status > STATUS_TIMEOUT_S:

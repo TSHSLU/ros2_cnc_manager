@@ -17,10 +17,7 @@ from launch_ros.actions import Node
 
 def generate_launch_description():
     fake = LaunchConfiguration('fake')
-    manager_config = os.path.join(
-        get_package_share_directory('cnc_manager'), 'config', 'ttc450.yaml')
-    handwheel_config = os.path.join(
-        get_package_share_directory('cnc_manager'), 'config', 'handwheel.yaml')
+    config = os.path.join(get_package_share_directory('cnc_manager'), 'config')
     grbl_config = os.path.join(get_package_share_directory('grbl_ros'), 'config', 'cnc001.yaml')
     return LaunchDescription([
         # Default true: forgetting the argument must never move the real machine.
@@ -40,8 +37,8 @@ def generate_launch_description():
              parameters=[grbl_config, {'port': LaunchConfiguration('port')}], output='screen',
              respawn=True, respawn_delay=2.0, condition=UnlessCondition(fake)),
         Node(package='cnc_manager', executable='manager_node', name='cnc_manager',
-             parameters=[manager_config], output='screen'),
+             parameters=[os.path.join(config, 'ttc450.yaml')], output='screen'),
         # Handwheel (ARCHITECTURE.md §7): also with fake:=true; without the Xpress it only warns.
         Node(package='cnc_manager', executable='handwheel_node', name='handwheel_node',
-             parameters=[handwheel_config], output='screen'),
+             parameters=[os.path.join(config, 'handwheel.yaml')], output='screen'),
     ])

@@ -4,18 +4,21 @@ Handwheel node: Contour ShuttleXpress → /cnc/jog_step and /cnc/stop (ARCHITECT
 Dial: one click = one step of the selected size. Shuttle ring: continuous jog while turned,
 stop on release. Buttons: axis X/Y/Z, step size, stop. State for display on /cnc/handwheel.
 """
+
 import glob
 import json
 import threading
 import time
 
+from evdev import ecodes, InputDevice
+from geometry_msgs.msg import Vector3
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
-from geometry_msgs.msg import Vector3
 from std_msgs.msg import String
 from std_srvs.srv import SetBool, Trigger
-from evdev import InputDevice, ecodes
+
+SHUTTLE_PERIOD_S = 0.05     # one jog piece per tick (20 Hz), see shuttle_step_mm in the yaml
 
 
 class HandwheelNode(Node):
@@ -24,22 +27,18 @@ class HandwheelNode(Node):
     def __init__(self):
         super().__init__('handwheel_node')
 
-        # Create publisher for jog step commands
         self.pub = self.create_publisher(Vector3, '/cnc/jog_step', 10)
         self.state_pub = self.create_publisher(String, '/cnc/handwheel', 10)
 
-        # service client
         self.stop_client = self.create_client(Trigger, '/cnc/stop')
 
-        # Create service server for toggling the handwheel state
-        self.handwheel_toggle_srv = self.create_service(
-            SetBool, '/cnc/handwheel_toggle', self.handwheel_toggle)
+        self.create_service(SetBool, '/cnc/handwheel_toggle', self.handwheel_toggle)
 
         p = self.declare_parameter
         self.device_glob = p('device_glob', '/dev/input/by-id/*ShuttleXpress*-event-*').value
-        self.STEPS = [mm / 1000.0 for mm in p('steps_mm', [1.0, 0.1, 0.01]).value]  # mm -> m
+        self.steps = [mm / 1000.0 for mm in p('steps_mm', [1.0, 0.1, 0.01]).value]  # mm -> m
         self.shuttle_step = p('shuttle_step_mm', 0.5).value / 1000.0
-        self.Buttons = {
+        self.buttons = {
             p('button_x', 260).value: ('axis', 'x'),
             p('button_y', 261).value: ('axis', 'y'),
             p('button_z', 262).value: ('axis', 'z'),
@@ -47,8 +46,6 @@ class HandwheelNode(Node):
             p('button_stop', 264).value: ('stop', None),    # call /cnc/stop
         }
 
-        # class variables
-        self.broadcast_period = 0.05  # shuttle timer -> 20 Hz, see shuttle_step_mm in the yaml
         self.axis = 'x'
         self.step_index = 0
         self.last_dial = None   # last dial counter, None = not known yet
@@ -60,7 +57,7 @@ class HandwheelNode(Node):
 
         # The shuttle needs a steady stream of pieces; a timer gives it, the device does not
         # (the ring only sends an event when its position changes).
-        self.timer = self.create_timer(self.broadcast_period, self.shuttle_tick)
+        self.create_timer(SHUTTLE_PERIOD_S, self.shuttle_tick)
         # Once per second, so that a GUI that connects later gets the state within 1 s.
         self.create_timer(1.0, self.publish_state)
 
@@ -108,12 +105,10 @@ class HandwheelNode(Node):
         # The release only shows as a report that holds nothing but the unchanged dial counter,
         # which is why reports are evaluated as a whole (see wheel_report()).
         if ev.type == ecodes.EV_KEY and ev.value == 1:           # button pressed
-            print('button', ev.code)
-            self.button(code=ev.code)
+            self.button(ev.code)
         elif ev.type == ecodes.EV_REL and ev.code in (ecodes.REL_WHEEL, ecodes.REL_DIAL):
             self.report[ev.code] = ev.value
         elif ev.type == ecodes.EV_SYN and ev.code == ecodes.SYN_REPORT and self.report:
-            print('report', self.report)
             if self.handwheel_enabled:
                 self.wheel_report(self.report.get(ecodes.REL_WHEEL),
                                   self.report.get(ecodes.REL_DIAL))
@@ -132,7 +127,7 @@ class HandwheelNode(Node):
             if counter is None:
                 # Without the counter in the report we could not see the release: refuse, and
                 # stop a running jog (the dial was turned to 0 while the ring was held).
-                self.get_logger().warn('Dauer-Jog gesperrt (Zählerstand 0): Rad eine Raste drehen')
+                self.get_logger().warn('Dauer-Jog gesperrt (Zähler 0): Rad eine Raste drehen')
                 ring = 0
             self.wheel(ring)
         elif counter is not None and counter == self.last_dial:
@@ -144,16 +139,14 @@ class HandwheelNode(Node):
             self.last_dial = counter
 
     def button(self, code):
-        """Handle button press events."""
-        action, value = self.Buttons.get(code, (None, None))
+        """Select the axis, change the step size or stop."""
+        action, value = self.buttons.get(code, (None, None))
         if action == 'axis':
-            # change axis
             self.axis = value
             self.get_logger().info(f'Axis changed to {self.axis}')
         elif action == 'step':
-            # cycle the step size
-            self.step_index = (self.step_index + 1) % len(self.STEPS)
-            self.get_logger().info(f'Step size changed to {self.STEPS[self.step_index]}')
+            self.step_index = (self.step_index + 1) % len(self.steps)
+            self.get_logger().info(f'Step size changed to {self.steps[self.step_index]}')
         elif action == 'stop':
             self.get_logger().info('Stop button pressed')
             # Otherwise shuttle_tick() would start a new jog as soon as the stop is done.
@@ -164,13 +157,11 @@ class HandwheelNode(Node):
 
     def dial(self, counter):
         """Handle a turn of the dial: one click = one step."""
-        print('dial raw', counter)
         if self.last_dial is not None and self.shuttle == 0:  # ignored while the ring is held
             # Counter 0..255 with wrap-around → step of -1 / +1
             step = (counter - self.last_dial + 128) % 256 - 128
-            print('  jog step', step)
             if step != 0:
-                self.send_jog(step * self.STEPS[self.step_index])
+                self.send_jog(step * self.steps[self.step_index])
 
     def wheel(self, position):
         """Handle the shuttle ring: -7..+7, 0 = released; only the direction is used (v1)."""
@@ -196,9 +187,7 @@ class HandwheelNode(Node):
     def send_jog(self, distance):
         """Send a jog step of distance (m, with sign) on the selected axis."""
         msg = Vector3()
-        msg.x = distance if self.axis == 'x' else 0.0
-        msg.y = distance if self.axis == 'y' else 0.0
-        msg.z = distance if self.axis == 'z' else 0.0
+        setattr(msg, self.axis, distance)   # the other axes stay 0.0
         self.pub.publish(msg)
         self.get_logger().debug(f'Jog {self.axis} {distance:+.5f} m')
 
@@ -230,7 +219,7 @@ class HandwheelNode(Node):
         """Publish the handwheel state for display (JSON like /cnc/status)."""
         state = {'connected': self.dev is not None, 'enabled': self.handwheel_enabled,
                  'axis': self.axis,
-                 'step_mm': self.STEPS[self.step_index] * 1000.0, 'shuttle': self.shuttle}
+                 'step_mm': self.steps[self.step_index] * 1000.0, 'shuttle': self.shuttle}
         self.state_pub.publish(String(data=json.dumps(state)))
 
     def destroy_node(self):
@@ -240,24 +229,19 @@ class HandwheelNode(Node):
                 self.dev.ungrab()
             except OSError:
                 pass    # already unplugged
-            print('Input device released and node destroyed')
         super().destroy_node()
 
 
-def main(args=None):
-    print('Handwheel node starting...')
-
-    rclpy.init(args=args)
-
-    handwheel_node = HandwheelNode()
+def main():
+    rclpy.init()
+    node = HandwheelNode()
     try:
-        rclpy.spin(handwheel_node)
+        rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass    # Ctrl+C or launch shutdown: a normal end, no traceback
-
-    # Destroy the node and shutdown ROS
-    handwheel_node.destroy_node()
-    rclpy.try_shutdown()
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
 
 
 if __name__ == '__main__':
