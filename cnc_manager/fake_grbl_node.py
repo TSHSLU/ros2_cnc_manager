@@ -3,7 +3,8 @@ Fake GRBL device: stands in for grbl_ros so cnc_manager can be tested without ha
 
 It offers the same /<machine_id>/* interfaces as grbl_ros plus realtime_cmd (patch P3), and it
 copies grbl_ros behaviour on purpose, so the manager is tested against what the real driver does:
-- state and position are only published when a '?' is processed (no own status timer),
+- state and position are only published when a '?' is processed, or by the status timer when
+  status_rate_hz is set,
 - a send_gcode_cmd goal that moves the machine waits through RUN and HOLD and succeeds only
   when the move ends in IDLE; error:N, alarm and a reset (stop) end it with success=false
   (grbl_ros patch P4),
@@ -49,6 +50,7 @@ class FakeGrbl(Node):
     def __init__(self):
         super().__init__('fake_grbl')
         self.machine_id = self.declare_parameter('machine_id', 'cnc_001').value
+        status_rate = self.declare_parameter('status_rate_hz', 0.0).value  # 0 = off, as grbl_ros
         # Travel of G38.2 until the probe touches; a shorter probe move fails with ALARM.
         self.declare_parameter('probe_contact_mm', 5.0)
 
@@ -63,6 +65,7 @@ class FakeGrbl(Node):
         self.feed = 0.0               # F modal state (mm/min)
         self.target = None            # end point of the current move (mm)
         self.rate = 0.0               # speed of the current move (mm/min)
+        self.jogs = []                # queued jogs after the current one: (target, rate)
         self.probe_left = None        # remaining travel until probe contact, None = no probing
         self.hold_time = 0.0
         self.resets = 0               # counts 0x18, so a goal sees a stop during its move
@@ -85,6 +88,9 @@ class FakeGrbl(Node):
         self.create_subscription(UInt8, prefix + 'realtime_cmd', self.on_realtime, 10,
                                  callback_group=realtime_group)
         self.create_timer(SIM_PERIOD_S, self.on_sim, callback_group=realtime_group)
+        if status_rate > 0.0:
+            self.create_timer(1.0 / status_rate, self.publish_status,
+                              callback_group=MutuallyExclusiveCallbackGroup())
         self.get_logger().info(f'Fake GRBL for "{self.machine_id}" ready, state ALARM.')
 
     # ------------------------------------------------------------ send_gcode_cmd (like grbl_ros)
@@ -125,7 +131,7 @@ class FakeGrbl(Node):
         if line == '$H':
             return self.home()
         if line.startswith('$J='):
-            self.wait_for_planner(line)
+            self.wait_for_planner()
         with self.lock:
             if line == '$X':
                 if self.state == 'ALARM':
@@ -144,16 +150,9 @@ class FakeGrbl(Node):
                 return 'error:8'  # simplification: real GRBL would buffer the line
             return self.gcode(line)
 
-    def wait_for_planner(self, line):
+    def wait_for_planner(self):
         """Delay a '$J' while the planner is full, like GRBL holding back its 'ok'."""
-        # The fake merges jogs into one target, so "full" is estimated from the remaining
-        # travel: PLANNER_BLOCKS segments of this jog's length.
-        segment = math.hypot(*(float(v) for k, v in WORD.findall(line) if k in 'XYZ'))
-        while True:
-            with self.lock:
-                if (self.state != 'JOG' or self.target is None
-                        or math.dist(self.target, self.pos) < PLANNER_BLOCKS * segment):
-                    return
+        while len(self.jogs) >= PLANNER_BLOCKS - 1:     # the current jog takes a block too
             time.sleep(SIM_PERIOD_S)
 
     def home(self):
@@ -173,7 +172,7 @@ class FakeGrbl(Node):
         return 'ok'
 
     def jog(self, text):
-        """Start or extend a jog. Called with the lock held."""
+        """Start a jog, or queue it behind the running ones. Called with the lock held."""
         if self.state not in ('IDLE', 'JOG'):
             return 'error:9' if self.state == 'ALARM' else 'error:8'
         words = WORD.findall(text.replace(' ', ''))
@@ -181,10 +180,15 @@ class FakeGrbl(Node):
         feed = [float(v) for k, v in words if k == 'F']
         if not feed:
             return 'error:22'
-        # A jog while jogging is queued by GRBL; here it extends the current target instead.
-        start = self.target if self.state == 'JOG' else self.pos
+        # A relative jog starts where the last queued one ends.
+        jogging = self.state == 'JOG'
+        start = self.jogs[-1][0] if self.jogs else self.target if jogging else self.pos
         absolute = 90.0 in g or (self.absolute and 91.0 not in g)
-        self.start_move(self.move_target(words, start, absolute, 53.0 in g), feed[-1], 'JOG')
+        target = self.move_target(words, start, absolute, 53.0 in g)
+        if jogging:
+            self.jogs.append((target, feed[-1]))
+        else:
+            self.start_move(target, feed[-1], 'JOG')
         return 'ok'
 
     def gcode(self, line):
@@ -277,8 +281,9 @@ class FakeGrbl(Node):
         self.get_logger().info(f'realtime 0x{byte:02X} -> {state}')
 
     def stop(self, state):
-        """Drop the current move. Called with the lock held."""
+        """Drop the current move and all queued jogs. Called with the lock held."""
         self.target, self.probe_left, self.state = None, None, state
+        self.jogs = []
 
     # ------------------------------------------------------------ simulation
     def on_sim(self):
@@ -298,13 +303,17 @@ class FakeGrbl(Node):
             self.advance(step, dist)
             if self.probe_left is not None:
                 self.probe_left -= step
-            if step == dist:
+            if step == dist and self.jogs:
+                self.target, self.rate = self.jogs.pop(0)
+            elif step == dist:
                 if self.probe_left is not None:
                     self.get_logger().warn('ALARM:5 (probe fail, no contact)')
                 self.stop('ALARM' if self.probe_left is not None else 'IDLE')
 
     def advance(self, step, dist):
         """Move `step` mm towards the target. Called with the lock held."""
+        if dist == 0.0:
+            return      # a queued jog to the point where the one before it has ended
         self.pos = [p + (t - p) * step / dist for p, t in zip(self.pos, self.target)]
 
     # ------------------------------------------------------------ status output (like grbl_ros)

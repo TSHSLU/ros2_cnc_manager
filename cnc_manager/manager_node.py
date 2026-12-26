@@ -7,10 +7,14 @@ with core/gcode.py and sends them one at a time to /<id>/send_gcode_cmd (dispatc
 How grbl_ros behaves and how this node copes with it:
 - A goal result alone does not end an activity ('$J' returns at once, for example). It ends when a
   status that arrived after the line was sent reports Idle (settle()).
-- State and position are only published when someone sends '?', so the manager polls whenever no
-  goal is running.
+- State and position come from its own status timer (status_rate_hz). When they do not, because
+  the timer is off or the driver is an older one, the manager polls with '?' whenever no goal is
+  running.
 - Realtime bytes (pause, resume, stop) go to /<id>/realtime_cmd (patch P3) and never wait for the
   dispatcher, so they also work while a goal is running.
+
+Tracking (/cnc/tracking on, targets on /cnc/target_pose): the machine follows the newest target
+until the mode is switched off, stopped, or the targets stop coming. See core/tracking.py for how.
 """
 
 import json
@@ -20,7 +24,7 @@ import time
 
 from cnc_interfaces.action import MoveTo
 from cnc_interfaces.srv import StringCommand
-from geometry_msgs.msg import Pose, Vector3
+from geometry_msgs.msg import Pose, PoseStamped, Vector3
 from grbl_msgs.action import SendGcodeCmd
 from grbl_msgs.msg import State
 import rclpy
@@ -32,7 +36,7 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from sensor_msgs.msg import JointState
 from std_msgs.msg import String, UInt8
-from std_srvs.srv import Trigger
+from std_srvs.srv import SetBool, Trigger
 import tf2_geometry_msgs  # noqa: F401  (registers PoseStamped with tf2)
 from tf2_ros import Buffer, TransformException, TransformListener
 
@@ -40,15 +44,18 @@ from .core import gcode, limits
 from .core.state_machine import (
     ALARM, DISCONNECTED, HOLD, HOMING, IDLE, JOG, MDI, MOVING, PROBING, REALTIME_MISSING, RUNNING,
     StateMachine)
+from .core.tracking import Tracker
 
 FEED_HOLD, RESUME, RESET, JOG_CANCEL = ord('!'), ord('~'), 0x18, 0x85
-POLL_PERIOD_S = 0.25    # '?' while no goal runs (4 Hz)
+POLL_PERIOD_S = 0.25    # '?' while no goal runs and no status comes by itself (4 Hz)
 WCS_POLLS = 4           # '$G' with every 4th poll (1 Hz)
 STATUS_PERIOD_S = 0.2   # /cnc/status (5 Hz)
 TICK_PERIOD_S = 0.1     # status timeout check
 HOLD_WAIT_S = 3.0       # stop waits this long for Hold:0 before it resets anyway
 STATUS_WAIT_S = 1.0     # unlock waits this long for a status that confirms Idle
 AT_TARGET_MM = 0.01     # move_to counts as reached within this distance
+TF_WAIT_S = 0.5         # move_to waits this long for the transform of its target
+TRACK_TF_WAIT_S = 0.1   # shorter for tracking: the next target is already on its way
 BASE_FRAME = 'base_link'  # grbl_ros publishes base_link -> <id>_machine with MPos
 
 
@@ -65,6 +72,10 @@ class CncManager(Node):
         self.probe_max = p('probe_max_mm', 30.0).value
         self.probe_feed = p('probe_feed_mm_min', 50.0).value
         self.probe_plate = p('probe_plate_mm', 12.0).value
+        self.track_feed = p('track_feed_mm_min', 600.0).value
+        self.track_period = p('track_period_s', 0.05).value
+        self.track_queue = p('track_queue_s', 0.2).value
+        self.track_timeout = p('track_timeout_s', 0.5).value
         self.limits = (tuple(p('x_limits_mm', [0.0, 455.0]).value),
                        tuple(p('y_limits_mm', [0.0, 462.0]).value),
                        tuple(p('z_limits_mm', [-78.0, 0.0]).value))
@@ -87,16 +98,20 @@ class CncManager(Node):
         # GRBL planner the 'ok' for '$J' is late, and 20 steps/s from the handwheel ring used to
         # take all executor threads, so nothing (not even stop) could run any more.
         self.jog_pending = None
-        self.jog_sending = False  # the sender thread has a '$J' on its way to GRBL
+        self.jog_sending = False  # a '$J' (jog step or tracking) is on its way to GRBL
+        self.tracker = None       # core/tracking.py while the tracking mode is on
+        self.target_reason = ''   # why the last tracking target was ignored, '' = it was not
         self.stopping = False     # a stop sequence is running; nothing else may start
         self.abort_program = False
         self.program, self.line, self.line_count = '', 0, 0
         self.message = ''
 
         # Group A: commands, one at a time. Group B: everything that must keep running while a
-        # command waits (GRBL status, timers, jog, move_to, pause/resume/stop).
+        # command waits (GRBL status, timers, jog, move_to, pause/resume/stop). Tracking targets
+        # have their own group: one that waits for tf must not take more than one thread.
         group_a = MutuallyExclusiveCallbackGroup()
         group_b = ReentrantCallbackGroup()
+        group_targets = MutuallyExclusiveCallbackGroup()
         # Latched like the publishers: GRBL reports the work offset only now and then.
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         grbl = f'/{self.machine_id}/'
@@ -109,6 +124,9 @@ class CncManager(Node):
                 (String, grbl + 'active_wcs', self.on_active_wcs, latched),
                 (Vector3, '/cnc/jog_step', self.on_jog_step, 10)):
             self.create_subscription(msg_type, topic, callback, qos, callback_group=group_b)
+        # Depth 1: only the newest target counts, older ones must not queue up.
+        self.create_subscription(PoseStamped, '/cnc/target_pose', self.on_target_pose, 1,
+                                 callback_group=group_targets)
         self.gcode_client = ActionClient(self, SendGcodeCmd, grbl + 'send_gcode_cmd',
                                          callback_group=group_b)
         self.realtime_pub = self.create_publisher(UInt8, grbl + 'realtime_cmd', 10)
@@ -122,6 +140,7 @@ class CncManager(Node):
                 (Trigger, 'probe', self.on_probe, group_a),
                 (StringCommand, 'send_gcode', self.on_send_gcode, group_a),
                 (StringCommand, 'start_program', self.on_start_program, group_a),
+                (SetBool, 'tracking', self.on_tracking, group_b),
                 (Trigger, 'pause', self.on_pause, group_b),
                 (Trigger, 'resume', self.on_resume, group_b),
                 (Trigger, 'stop', self.on_stop, group_b)):
@@ -154,7 +173,7 @@ class CncManager(Node):
             self.get_logger().info(text)
 
     def answer(self, response, success, message):
-        """Fill a Trigger/StringCommand response and report it."""
+        """Fill a Trigger/SetBool/StringCommand response and report it."""
         response.success, response.message = success, message
         self.say(message, error=not success)
         return response
@@ -305,8 +324,11 @@ class CncManager(Node):
             self.wcs = msg.data
 
     def on_poll(self):
-        """Ask GRBL for a status unless a goal is running (grbl_ros polls during goals)."""
-        self.send('?', blocking=False)
+        """Ask GRBL for a status, unless grbl_ros sends it by itself or a goal is running."""
+        last = self.sm.last_status
+        # Half a period: with the driver's timer off, the last status is our own previous poll.
+        if last is None or time.monotonic() - last > POLL_PERIOD_S / 2:
+            self.send('?', blocking=False)
         # The status does not name the coordinate system. Asking again and again also catches
         # changes nobody announces: a program with G55, or a stop (the reset goes back to G54).
         self.polls += 1
@@ -370,6 +392,7 @@ class CncManager(Node):
         self.send('$X')
         self.send('G90')  # see run_home
         with self.lock:
+            self.sm.old_alarm = False   # '$X' is through: an ALARM reported from now on is real
             seq = self.status_seq
             self.lock.wait_for(lambda: self.status_seq > seq, STATUS_WAIT_S)
             grbl = self.grbl
@@ -443,6 +466,88 @@ class CncManager(Node):
             if not ok:
                 self.say(f'Jog von GRBL abgelehnt: {line}', error=True)
 
+    # ================================================================ tracking
+
+    def on_tracking(self, request, response):
+        """Switch the tracking mode on (homed and idle only) or off (stops the motion)."""
+        if not request.data:
+            success, message = self.stop(only_tracking=True)
+            return self.answer(response, success, message)
+
+        def start():
+            self.target_reason = ''
+            self.tracker = Tracker(self.mpos, time.monotonic(), self.track_feed,
+                                   self.track_queue, self.track_timeout)
+            return ''
+
+        reason = self.begin('tracking', start)
+        if reason:
+            return self.answer(response, False, reason)
+        self.start_thread(self.run_tracking, self.tracker)
+        return self.answer(response, True, 'Tracking ein, warte auf Ziele auf /cnc/target_pose')
+
+    def on_target_pose(self, msg):
+        """
+        Take the newest target (any tf frame) while the tracking mode is on, else ignore it.
+
+        A target that cannot be used is reported once, not with every message: targets arrive
+        many times per second. The machine then stays with the last valid target.
+        """
+        if not self.sm.tracking():
+            return
+        target = None
+        try:
+            target = self.to_base_mm(msg, TRACK_TF_WAIT_S)
+            reason = limits.outside(target, self.limits)
+        except TransformException as error:
+            reason = f'tf: {error}'
+        with self.lock:
+            if self.tracker is None:
+                return      # stopped in the meantime
+            self.tracker.new_target(None if reason else target, time.monotonic())
+            changed = bool(reason) != bool(self.target_reason)
+            self.target_reason = reason
+        if changed:
+            self.say(f'Tracking: Ziel ignoriert: {reason}' if reason else
+                     'Tracking: Ziel wieder gültig', error=bool(reason))
+
+    def run_tracking(self, tracker):
+        """
+        Send one piece per period towards the newest target until the mode ends (thread).
+
+        A fixed period instead of one piece per target message, so that the motion does not
+        depend on how fast or how evenly the targets arrive.
+        """
+        sent_seq = self.status_seq      # status count when the last piece was accepted
+        while rclpy.ok():
+            started = time.monotonic()
+            with self.lock:
+                # Another tracker: switched off and on again, the new one has its own thread.
+                if self.stopping or self.tracker is not tracker or not self.sm.tracking():
+                    return
+                paused = self.sm.state == HOLD
+                idle = self.grbl == 'IDLE' and self.status_seq > sent_seq
+                tracker.measured(self.mpos, stopped=paused or idle)
+                silent = not paused and tracker.timed_out(started)
+                point = None if paused or silent else tracker.next_piece()
+                self.jog_sending = point is not None
+            if silent:
+                return self.end_tracking(f'kein Ziel seit {self.track_timeout} s')
+            if point:
+                accepted = self.send(gcode.track_line(point, self.track_feed))
+                with self.lock:
+                    self.jog_sending = False
+                    sent_seq = self.status_seq
+                    self.lock.notify_all()
+                if not accepted:
+                    return self.end_tracking('Bewegung von GRBL abgelehnt')
+            time.sleep(max(0.0, started + self.track_period - time.monotonic()))
+
+    def end_tracking(self, reason):
+        """Stop the motion and leave the tracking mode, unless something else has ended it."""
+        if self.stop(only_tracking=True)[0]:
+            self.say(f'Tracking beendet: {reason}', error=True)
+
     # ================================================================ program
 
     def on_start_program(self, request, response):
@@ -492,19 +597,30 @@ class CncManager(Node):
     # ================================================================ pause, resume, stop
 
     def on_pause(self, request, response):
-        """Feed hold; the running line or move_to waits in HOLD."""
+        """
+        Feed hold; the running line or move_to waits in HOLD.
+
+        Tracking moves with jogs, which GRBL cannot hold, only cancel. That is enough: after the
+        resume, new pieces lead on to the newest target.
+        """
+        tracking = self.sm.tracking()
         reason = self.begin('pause')
         if reason:
             return self.answer(response, False, reason)
-        self.realtime(FEED_HOLD)
+        if tracking:
+            self.cancel_jog()
+        else:
+            self.realtime(FEED_HOLD)
         return self.answer(response, True, 'Pause (Feed-Hold)')
 
     def on_resume(self, request, response):
         """Cycle start; back to the state before the pause."""
+        tracking = self.sm.tracking()
         reason = self.begin('resume')
         if reason:
             return self.answer(response, False, reason)
-        self.realtime(RESUME)
+        if not tracking:    # there GRBL is idle and has nothing to resume
+            self.realtime(RESUME)
         return self.answer(response, True, 'weiter')
 
     def on_stop(self, request, response):
@@ -512,11 +628,33 @@ class CncManager(Node):
         success, message = self.stop()
         return self.answer(response, success, message)
 
-    def stop(self):
-        """Run the stop sequence for the current state; return (success, message)."""
+    def cancel_jog(self):
+        """
+        Stop a jog and drop the queued ones (0x85); GRBL keeps its position and needs no reset.
+
+        A '$J' already on its way could reach GRBL after the cancel and start a new jog: wait for
+        it, then cancel once more.
+        """
+        self.realtime(JOG_CANCEL)
+        with self.lock:
+            in_flight = self.jog_sending
+            self.lock.wait_for(lambda: not self.jog_sending, HOLD_WAIT_S)
+        if in_flight:
+            self.realtime(JOG_CANCEL)
+
+    def stop(self, only_tracking=False):
+        """
+        Run the stop sequence for the current state; return (success, message).
+
+        only_tracking=True stops nothing but the tracking mode, so that switching it off late
+        cannot stop a move that has been started since.
+        """
         with self.lock:
             reason = 'Stopp läuft bereits' if self.stopping else self.sm.check(
                 'stop', self.realtime_available())
+            tracking = self.sm.tracking()
+            if only_tracking and not tracking:
+                reason = 'Tracking ist nicht eingeschaltet'
             if reason == REALTIME_MISSING and self.sm.state == RUNNING:
                 # The machine cannot be stopped, but at least no further line is sent.
                 self.abort_program = True
@@ -528,15 +666,8 @@ class CncManager(Node):
         if reason:
             return False, reason
         note = ''
-        if state == JOG:
-            self.realtime(JOG_CANCEL)
-            # A '$J' already on its way could reach GRBL after the cancel and start a new jog:
-            # wait for it, then cancel once more.
-            with self.lock:
-                in_flight = self.jog_sending
-                self.lock.wait_for(lambda: not self.jog_sending, HOLD_WAIT_S)
-            if in_flight:
-                self.realtime(JOG_CANCEL)
+        if state == JOG or tracking:
+            self.cancel_jog()
         elif state in (MDI, MOVING, RUNNING, HOLD, DISCONNECTED):
             # Hold first so that the reset happens at standstill and GRBL keeps its position.
             self.realtime(FEED_HOLD)
@@ -550,7 +681,7 @@ class CncManager(Node):
             self.stopping = False
             if not self.sm.check('stop', True):
                 self.sm.apply('stop')
-            self.jog_target = None
+            self.jog_target = self.tracker = None
             self.lock.notify_all()
             state = self.sm.state
         return True, f'gestoppt, Zustand {state}{note}'
@@ -570,7 +701,7 @@ class CncManager(Node):
         result = MoveTo.Result()
         reason, target = '', None
         try:
-            target = self.to_base_mm(goal.target)
+            target = self.to_base_mm(goal.target, TF_WAIT_S)
         except TransformException as error:
             reason = f'tf: {error}'
         feed = gcode.mps_to_mm_min(goal.feed) if goal.feed > 0.0 else self.move_feed
@@ -594,6 +725,9 @@ class CncManager(Node):
         ok, settled = self.run_line(MOVING, gcode.move_line(target, feed, goal.rapid), feedback)
         self.finish(MOVING, ok)
         with self.lock:
+            if settled:     # the last position message may still be on its way
+                self.lock.wait_for(lambda: math.dist(target, self.mpos) <= AT_TARGET_MM,
+                                   STATUS_WAIT_S)
             missing = math.dist(target, self.mpos)
             state = self.sm.state
         if goal_handle.is_cancel_requested:
@@ -609,10 +743,15 @@ class CncManager(Node):
         self.say(f'move_to: {result.message}', error=not result.success)
         return result
 
-    def to_base_mm(self, target):
-        """Transform a PoseStamped to base_link and return (x, y, z) in mm; orientation ignored."""
+    def to_base_mm(self, target, wait_s):
+        """
+        Transform a PoseStamped to base_link and return (x, y, z) in mm; orientation ignored.
+
+        Waits up to wait_s for the transform and raises TransformException without one.
+        """
         if target.header.frame_id not in ('', BASE_FRAME):
-            target = self.tf_buffer.transform(target, BASE_FRAME, timeout=Duration(seconds=0.5))
+            target = self.tf_buffer.transform(target, BASE_FRAME,
+                                              timeout=Duration(seconds=wait_s))
         return gcode.point_mm(target.pose.position)
 
     # ================================================================ probe

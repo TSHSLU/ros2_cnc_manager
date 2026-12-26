@@ -47,6 +47,18 @@ def jog_line(step_mm, feed_mm_min):
     return f'$J=G91 G21 {" ".join(words)} F{feed_mm_min:.1f}'
 
 
+def track_line(point_mm, feed_mm_min):
+    """
+    Return the jog to a point in machine coordinates (G53), one piece of the way to a target.
+
+    A jog, because it can be cancelled (0x85) without the reset that a G1 move would need.
+    Absolute, because then a lost or repeated piece shifts nothing: the next one still ends where
+    it should.
+    """
+    xyz = ' '.join(f'{axis}{num(v)}' for axis, v in zip(AXES, point_mm))
+    return f'$J=G53 G90 G21 {xyz} F{feed_mm_min:.1f}'
+
+
 def move_line(target_mm, feed_mm_min, rapid):
     """
     Return the absolute move in machine coordinates (G53) for move_to.

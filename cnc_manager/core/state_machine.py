@@ -16,8 +16,9 @@ MOVING = 'MOVING'
 RUNNING = 'RUNNING'
 HOLD = 'HOLD'
 PROBING = 'PROBING'
+TRACKING = 'TRACKING'
 
-STATES = (DISCONNECTED, ALARM, HOMING, IDLE, JOG, MDI, MOVING, RUNNING, HOLD, PROBING)
+STATES = (DISCONNECTED, ALARM, HOMING, IDLE, JOG, MDI, MOVING, RUNNING, HOLD, PROBING, TRACKING)
 
 # Command matrix §5: states in which a command is accepted.
 ALLOWED = {
@@ -28,12 +29,13 @@ ALLOWED = {
     'move_to': {IDLE},
     'start_program': {IDLE},
     'probe': {IDLE},
-    'pause': {MOVING, RUNNING},
+    'tracking': {IDLE},
+    'pause': {MOVING, RUNNING, TRACKING},
     'resume': {HOLD},
     'stop': set(STATES),    # also DISCONNECTED: a missing status must not block a stop
 }
-NEEDS_HOMED = {'move_to', 'start_program', 'probe'}
-NEEDS_REALTIME = {'pause', 'resume', 'stop'}
+NEEDS_HOMED = {'move_to', 'start_program', 'probe', 'tracking'}
+NEEDS_REALTIME = {'pause', 'resume', 'stop', 'tracking'}    # tracking ends with a jog cancel
 
 # State entered when an accepted command is applied (pause, resume and stop are special).
 TARGET = {
@@ -44,6 +46,7 @@ TARGET = {
     'move_to': MOVING,
     'start_program': RUNNING,
     'probe': PROBING,
+    'tracking': TRACKING,
 }
 
 STATUS_TIMEOUT_S = 1.5
@@ -58,7 +61,7 @@ class StateMachine:
         self.homed = False
         self.before_hold = None  # state to return to on resume
         self.hold_seen = False   # GRBL has reported the current hold
-        self.old_alarm = False   # homing has started, GRBL may still report the alarm before it
+        self.old_alarm = False   # home or unlock sent, GRBL may still report the alarm before it
         self.last_status = None  # time of the last GRBL status (s)
 
     def check(self, command, realtime_available) -> str:
@@ -89,7 +92,7 @@ class StateMachine:
                 self.state, self.before_hold = IDLE, None
         else:
             self.state = TARGET[command]
-            self.old_alarm = command == 'home'
+            self.old_alarm = command in ('home', 'unlock')
 
     def finished(self, ok=True):
         """End the running activity; failed homing ends in ALARM."""
@@ -101,6 +104,10 @@ class StateMachine:
         elif self.state in (JOG, MDI, MOVING, RUNNING, PROBING):
             self.state = IDLE
 
+    def tracking(self):
+        """Tell whether the tracking mode is on: following a target, or paused while doing so."""
+        return TRACKING in (self.state, self.before_hold)
+
     def grbl_state(self, name, now):
         """Take a GRBL status (state_name of /<id>/state, e.g. 'IDLE' or 'HOLD:0')."""
         self.last_status = now
@@ -108,8 +115,9 @@ class StateMachine:
         if grbl != 'ALARM':
             self.old_alarm = False
         if grbl == 'ALARM':
-            # A report sent before '$H' reached GRBL is no failure; a real one fails the '$H' too.
-            if not (self.state == HOMING and self.old_alarm):
+            # A report sent before '$H' or '$X' reached GRBL is no failure. A real one fails the
+            # '$H' too, and after '$X' the manager waits for a fresh report.
+            if not (self.state in (HOMING, IDLE) and self.old_alarm):
                 self.to_alarm()
         elif self.state == DISCONNECTED and grbl == 'IDLE':
             # Only Idle/Alarm leave DISCONNECTED; a machine found moving is not ours to take over.
@@ -119,9 +127,11 @@ class StateMachine:
             if self.state != HOLD:
                 self.before_hold, self.state = self.state, HOLD
             self.hold_seen = True
-        elif self.state == HOLD and self.hold_seen and grbl in ('RUN', 'IDLE'):
+        elif (self.state == HOLD and self.hold_seen and grbl in ('RUN', 'IDLE')
+              and self.before_hold != TRACKING):
             # Over without our resume, or a late HOLD report had come after it. Only once the hold
-            # was seen: right after a pause, reports from before it still arrive.
+            # was seen: right after a pause, reports from before it still arrive. Not for tracking:
+            # its pause is a jog cancel, so GRBL is Idle during the whole pause.
             self.state, self.before_hold = self.before_hold, None
 
     def tick(self, now):

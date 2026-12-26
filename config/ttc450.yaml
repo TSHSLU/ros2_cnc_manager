@@ -20,6 +20,14 @@ cnc_manager:
     jog_feed_mm_min: 600.0          # prüfen
     move_feed_mm_min: 500.0         # move_to when the goal gives feed = 0; prüfen
 
+    # Tracking (/cnc/tracking, /cnc/target_pose): the way to the target is sent in short pieces.
+    track_feed_mm_min: 600.0
+    track_period_s: 0.05            # one piece per period
+    # Motion kept queued in GRBL. A new target takes effect after about this time; when the motion
+    # stutters, the queue runs empty between two pieces: raise it in steps of 0.05.
+    track_queue_s: 0.2
+    track_timeout_s: 0.5            # watchdog: stop when no target message came for this long
+
     # Probe: G91 G38.2 Z-<probe_max_mm> F<probe_feed_mm_min>, then G10 L20 P0 Z<probe_plate_mm>
     probe_max_mm: 30.0              # prüfen
     probe_feed_mm_min: 50.0         # prüfen

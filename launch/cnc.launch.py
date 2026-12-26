@@ -14,6 +14,10 @@ from launch.conditions import IfCondition, UnlessCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
+# The driver polls GRBL by itself, so that polls no longer keep the manager's commands waiting.
+# One report takes about 10 ms on the serial line; much more than 20 Hz would slow the commands.
+STATUS_RATE = {'status_rate_hz': 20.0}
+
 
 def generate_launch_description():
     fake = LaunchConfiguration('fake')
@@ -28,14 +32,14 @@ def generate_launch_description():
         DeclareLaunchArgument('port', default_value='/dev/cnc',
                               description='serial port of the GRBL board (fake:=false only)'),
         Node(package='cnc_manager', executable='fake_grbl_node', name='fake_grbl',
-             parameters=[{'machine_id': 'cnc_001'}], output='screen',
+             parameters=[{'machine_id': 'cnc_001'}, STATUS_RATE], output='screen',
              condition=IfCondition(fake)),
         # grbl_node exits when the port is missing or lost (emergency stop cuts the controller
         # power); respawn opens it again once the controller is back. Meanwhile the manager
         # reports DISCONNECTED.
         Node(package='grbl_ros', executable='grbl_node', name='grbl_device',
-             parameters=[grbl_config, {'port': LaunchConfiguration('port')}], output='screen',
-             respawn=True, respawn_delay=2.0, condition=UnlessCondition(fake)),
+             parameters=[grbl_config, STATUS_RATE, {'port': LaunchConfiguration('port')}],
+             output='screen', respawn=True, respawn_delay=2.0, condition=UnlessCondition(fake)),
         Node(package='cnc_manager', executable='manager_node', name='cnc_manager',
              parameters=[os.path.join(config, 'ttc450.yaml')], output='screen'),
         # Handwheel (ARCHITECTURE.md §7): also with fake:=true; without the Xpress it only warns.
