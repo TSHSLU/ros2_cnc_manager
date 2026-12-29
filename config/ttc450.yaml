@@ -25,7 +25,7 @@ cnc_manager:
     track_period_s: 0.05            # one piece per period
     # Motion kept queued in GRBL. A new target takes effect after about this time; when the motion
     # stutters, the queue runs empty between two pieces: raise it in steps of 0.05.
-    track_queue_s: 0.2
+    track_queue_s: 0.3
     track_timeout_s: 0.5            # watchdog: stop when no target message came for this long
 
     # Probe: G91 G38.2 Z-<probe_max_mm> F<probe_feed_mm_min>, then G10 L20 P0 Z<probe_plate_mm>
