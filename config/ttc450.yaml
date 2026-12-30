@@ -20,6 +20,11 @@ cnc_manager:
     jog_feed_mm_min: 600.0          # prüfen
     move_feed_mm_min: 500.0         # move_to when the goal gives feed = 0; prüfen
 
+    # true: program lines are sent ahead, the machine does not stop between them.
+    # false: every line waits until the machine stands still. Can be changed while running:
+    # ros2 param set /cnc_manager stream_program false
+    stream_program: true
+
     # Tracking (/cnc/tracking, /cnc/target_pose): the way to the target is sent in short pieces.
     track_feed_mm_min: 600.0
     track_period_s: 0.05            # one piece per period

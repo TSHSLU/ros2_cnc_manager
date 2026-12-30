@@ -9,6 +9,21 @@ ros2 launch cnc_manager cnc.launch.py                # simulator, no hardware
 ros2 launch cnc_manager cnc.launch.py fake:=false    # the real machine
 ```
 
+## Programs
+
+`/cnc/start_program` streams a G-code file: each line follows as soon as GRBL has accepted the one
+before, so the machine does not stop between two lines. `line` in `/cnc/status` is the line sent; the
+machine is up to a full planner (about 15 moves) behind. One line takes roughly 20 to 40 ms through
+ROS 2, so moves much shorter than 0.5 mm at 800 mm/min can still make it hesitate.
+
+For comparison, the old behaviour (standstill after every line) can be switched on while running:
+
+```bash
+ros2 param set /cnc_manager stream_program false
+```
+
+It needs the branch `feature/program-streaming` (field `no_wait`) of `grbl_msgs` and `grbl_ros`.
+
 ## Leading the machine from your own node (tracking)
 
 For reactive moves, where the target changes while the machine is moving. For a single move to a
@@ -55,4 +70,5 @@ ros2 service call /cnc/tracking std_srvs/srv/SetBool "{data: true}"     # in a s
 ```bash
 python3 -m pytest test              # logic and code style, no ROS nodes needed
 python3 test/check_tracking.py      # whole stack in the simulator, see the file header
+python3 test/check_program.py       # program streaming, the same way
 ```

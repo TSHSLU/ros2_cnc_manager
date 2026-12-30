@@ -10,6 +10,9 @@ import re
 
 AXES = 'XYZ'
 COMMENT = re.compile(r'\([^)]*\)')
+# A short dwell: GRBL answers 'ok' only when all planned moves are done (GRBL wiki, Interface,
+# 'Synchronization'). It changes no modal state.
+WAIT_LINE = 'G4 P0.01'
 
 
 def m_to_mm(value: float):

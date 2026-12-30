@@ -8,7 +8,7 @@ serial protocol of grbl_ros is tested. It copies the GRBL behaviours that broke 
 - '?', '!', '~', 0x18 and 0x85 are realtime bytes, taken out of the stream at once.
 - In a feed hold no line is parsed until resume, not even an empty one ('ok' is held back).
 - 'ok' for a move comes when it enters the planner (15 blocks), not when it is done; G38.2 and
-  $H answer only when finished.
+  $H answer only when finished, G4 and M lines only when all moves before them are done.
 - A reset prints the banner; a reset while moving ends in ALARM.
 No acceleration, no arcs; positions are machine coordinates in mm.
 """
@@ -42,7 +42,7 @@ class Emulator:
         self.feed = 500.0
         self.hold_at = 0.0
         self.busy_until = 0.0     # $H blocks the parser until then
-        self.waiting_ok = None    # 'home' or 'probe': answer when that is finished
+        self.waiting_ok = None    # 'home', 'probe', 'm0': answer when that is finished
         self.write('')
         self.write(BANNER)
         self.write("[MSG:'$H'|'$X' to unlock]")
@@ -66,6 +66,9 @@ class Emulator:
             elif byte == ord('~'):
                 if self.state == 'Hold:0':
                     self.state = 'Run' if self.moves else 'Idle'
+                    if self.waiting_ok == 'm0':
+                        self.waiting_ok = None
+                        self.write('ok')
             elif byte == 0x18:
                 self.reset()
             elif byte == 0x85:
@@ -90,8 +93,12 @@ class Emulator:
             if self.state.startswith('Hold') or self.waiting_ok or \
                     time.monotonic() < self.busy_until or len(self.moves) >= PLANNER_BLOCKS:
                 return
-            line, self.rx = self.rx.split(b'\n', 1)
-            answer = self.execute(line.decode().strip().upper().replace(' ', ''))
+            line, rest = self.rx.split(b'\n', 1)
+            line = line.decode().strip().upper().replace(' ', '')
+            if self.moves and re.search(r'M|G4(?!\d)', line):
+                return      # GRBL finishes all moves first
+            self.rx = rest
+            answer = self.execute(line)
             if answer:
                 self.write(answer)
 
@@ -124,6 +131,9 @@ class Emulator:
         if 38.2 in g:
             self.add_move(self.target(axes, False), 'probe')
             self.waiting_ok = 'probe'
+            return None
+        if ('M', '0') in words:     # program pause: the 'ok' comes after the resume
+            self.state, self.waiting_ok = 'Hold:0', 'm0'
             return None
         if axes:
             self.add_move(self.target(axes, 53 in g), 'run')

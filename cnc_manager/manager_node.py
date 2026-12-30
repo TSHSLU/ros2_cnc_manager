@@ -72,6 +72,7 @@ class CncManager(Node):
         self.probe_max = p('probe_max_mm', 30.0).value
         self.probe_feed = p('probe_feed_mm_min', 50.0).value
         self.probe_plate = p('probe_plate_mm', 12.0).value
+        p('stream_program', True)       # read at every program start, see run_program()
         self.track_feed = p('track_feed_mm_min', 600.0).value
         self.track_period = p('track_period_s', 0.05).value
         self.track_queue = p('track_queue_s', 0.2).value
@@ -216,12 +217,13 @@ class CncManager(Node):
 
     # ================================================================ dispatcher
 
-    def send(self, line, on_wait=None, blocking=True):
+    def send(self, line, on_wait=None, blocking=True, no_wait=False):
         """
         Send one line to grbl_ros and wait for the goal result; True means 'ok'.
 
         Only one goal runs at a time. With blocking=False (status poll) it returns None at
         once when another goal is running. on_wait() is called every 0.2 s while waiting.
+        With no_wait=True the goal ends when GRBL has accepted the line, not when the move is done.
         """
         if not self.dispatch_lock.acquire(blocking=blocking):
             return None
@@ -229,7 +231,7 @@ class CncManager(Node):
             if not self.gcode_client.server_is_ready():
                 return False
             handle = self.wait(self.gcode_client.send_goal_async(
-                SendGcodeCmd.Goal(command=line)), on_wait)
+                SendGcodeCmd.Goal(command=line, no_wait=no_wait)), on_wait)
             if handle is None or not handle.accepted:
                 return False
             result = self.wait(handle.get_result_async(), on_wait)
@@ -571,7 +573,16 @@ class CncManager(Node):
         return self.answer(response, True, f'Programm gestartet: {len(lines)} Zeilen')
 
     def run_program(self, lines):
-        """Send one line, wait until GRBL is Idle again (through HOLD), then the next."""
+        """
+        Stream the lines: each one follows as soon as GRBL has accepted the one before.
+
+        So GRBL always knows the next moves and does not stop between two lines. When its planner
+        is full (about 15 moves), it holds the 'ok' back; that slows the sending down by itself.
+        self.line is therefore the line sent, the machine is up to a full planner behind.
+        Only the last line waits until GRBL is Idle again (through HOLD). With the parameter
+        stream_program off, every line does.
+        """
+        stream = self.get_parameter('stream_program').value
         ok, text = True, 'Programm fertig'
         for number, line in enumerate(lines, 1):
             with self.lock:
@@ -583,13 +594,21 @@ class CncManager(Node):
                 if self.sm.state != RUNNING or self.stopping:
                     return  # stop or alarm report themselves
                 self.line = number
-            ok, settled = self.run_line(RUNNING, line)
+            if stream and number < len(lines):
+                ok = settled = self.send(line, no_wait=True)
+            else:
+                ok, settled = self.run_line(RUNNING, line)
             if not ok:
                 if self.interrupted(RUNNING):
                     return  # stopped, not refused: the stop reports itself
                 text = f'Zeile {number} von GRBL abgelehnt: {line}'
                 break
             if not settled:
+                return
+        if not ok and stream:
+            # The lines before the bad one are still being driven: not finished before they are.
+            self.run_line(RUNNING, gcode.WAIT_LINE)
+            if self.interrupted(RUNNING):
                 return
         self.finish(RUNNING, ok)
         self.say(text, error=not ok)

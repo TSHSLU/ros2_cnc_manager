@@ -246,7 +246,7 @@ class Check(Node):
             file.write('G21 G91\n' + 'G1 X1 F600\nG1 X-1\n' * 5 + 'G1 X30\nG90\n')
             file.flush()
             self.expect('start_program', self.call('start_program', file.name).success)
-            self.until(lambda: self.status['line'] == 12)
+            self.until(lambda: self.status['line'] >= 12)
             self.expect('pause in the program', self.call('pause').success and self.still()
                         and self.state('HOLD')())
             self.call('resume')

@@ -8,9 +8,9 @@ copies grbl_ros behaviour on purpose, so the manager is tested against what the 
 - a send_gcode_cmd goal that moves the machine waits through RUN and HOLD and succeeds only
   when the move ends in IDLE; error:N, alarm and a reset (stop) end it with success=false
   (grbl_ros patch P4),
-- '$J=' returns as soon as GRBL accepts it: at once, or, with a full planner, only when a
-  queued jog is done (like GRBL's late 'ok'); '$H' blocks without status until homing is done,
-  '?' never waits.
+- '$J=' and goals with no_wait return as soon as GRBL accepts the line: at once, or, with a full
+  planner, only when a queued move is done (like GRBL's late 'ok'); '$H' blocks without status
+  until homing is done, '?' never waits.
 Hold is published as HOLD:1 / HOLD:0, like grbl_ros with the P3 handle_state fix.
 """
 
@@ -38,7 +38,7 @@ RAPID_MM_MIN = 1500.0     # G0 speed
 HOME_TIME_S = 2.0         # duration of a simulated homing cycle
 HOLD_DECEL_S = 0.2        # time from HOLD:1 (decelerating) to HOLD:0 (stopped)
 SIM_PERIOD_S = 0.02       # motion simulation step
-PLANNER_BLOCKS = 15       # GRBL planner size: with this many jogs queued, the next 'ok' waits
+PLANNER_BLOCKS = 15       # GRBL planner size: with this many moves, the next 'ok' waits
 FEEDBACK_PERIOD_S = 0.05  # status rate while a goal waits for a move (grbl_ros polls at 20 Hz)
 
 WORD = re.compile(r'([A-Z])([-+]?\d*\.?\d+)')
@@ -65,7 +65,7 @@ class FakeGrbl(Node):
         self.feed = 0.0               # F modal state (mm/min)
         self.target = None            # end point of the current move (mm)
         self.rate = 0.0               # speed of the current move (mm/min)
-        self.jogs = []                # queued jogs after the current one: (target, rate)
+        self.queue = []                # queued moves after the current one: (target, rate)
         self.probe_left = None        # remaining travel until probe contact, None = no probing
         self.hold_time = 0.0
         self.resets = 0               # counts 0x18, so a goal sees a stop during its move
@@ -108,6 +108,8 @@ class FakeGrbl(Node):
         if reply != 'ok':
             self.get_logger().warn(f'[ {command} ] not done: {reply}')
             result.success = False
+        elif goal_handle.request.no_wait:
+            result.success = True
         else:
             self.publish_status()
             moved = False
@@ -132,6 +134,8 @@ class FakeGrbl(Node):
             return self.home()
         if line.startswith('$J='):
             self.wait_for_planner()
+        elif not line.startswith('$') and not self.wait_for_parser(line):
+            return 'Grbl'   # a reset came first: the line is gone
         with self.lock:
             if line == '$X':
                 if self.state == 'ALARM':
@@ -146,14 +150,29 @@ class FakeGrbl(Node):
                 return 'ok'  # $$, $# ... are only answered, they change nothing here
             if self.state == 'ALARM':
                 return 'error:9'
-            if self.state != 'IDLE':
-                return 'error:8'  # simplification: real GRBL would buffer the line
+            if self.state not in ('IDLE', 'RUN'):
+                return 'error:8'
             return self.gcode(line)
 
     def wait_for_planner(self):
         """Delay a '$J' while the planner is full, like GRBL holding back its 'ok'."""
-        while len(self.jogs) >= PLANNER_BLOCKS - 1:     # the current jog takes a block too
+        while len(self.queue) >= PLANNER_BLOCKS - 1:     # the current jog takes a block too
             time.sleep(SIM_PERIOD_S)
+
+    def wait_for_parser(self, line):
+        """
+        Delay a G-code line as GRBL does; return False when a reset drops it meanwhile.
+
+        In a hold nothing is parsed. A plain move needs room in the planner. All other lines wait
+        here until the moves before them are done, which GRBL does for M, G4 and G10 only.
+        """
+        resets = self.resets
+        plain = not re.search(r'M|G(4|10|28|30|38\.2|5[4-9]|9[0-2])(?![\d.])', line)
+        while self.resets == resets and (
+                self.state.startswith('HOLD')
+                or self.state == 'RUN' and (not plain or len(self.queue) >= PLANNER_BLOCKS - 1)):
+            time.sleep(SIM_PERIOD_S)
+        return self.resets == resets
 
     def home(self):
         """Block like '$H' on the real machine; a reset during homing ends in ALARM."""
@@ -182,17 +201,19 @@ class FakeGrbl(Node):
             return 'error:22'
         # A relative jog starts where the last queued one ends.
         jogging = self.state == 'JOG'
-        start = self.jogs[-1][0] if self.jogs else self.target if jogging else self.pos
+        start = self.queue[-1][0] if self.queue else self.target if jogging else self.pos
         absolute = 90.0 in g or (self.absolute and 91.0 not in g)
         target = self.move_target(words, start, absolute, 53.0 in g)
         if jogging:
-            self.jogs.append((target, feed[-1]))
+            self.queue.append((target, feed[-1]))
         else:
             self.start_move(target, feed[-1], 'JOG')
         return 'ok'
 
     def gcode(self, line):
-        """Handle one G-code line in IDLE. Called with the lock held."""
+        """Handle one G-code line in IDLE or RUN. Called with the lock held."""
+        if WORD.sub('', line.replace(' ', '')):
+            return 'error:20'   # something that is not a word
         words = WORD.findall(line.replace(' ', ''))
         g = [float(v) for k, v in words if k == 'G']
         for k, v in words:
@@ -225,11 +246,17 @@ class FakeGrbl(Node):
             return 'ok'
         if (self.motion == 1 or probing) and self.feed <= 0.0:
             return 'error:22'
-        target = self.move_target(words, self.pos, self.absolute, 53.0 in g)
+        # A line sent ahead starts where the last queued move ends.
+        running = self.state == 'RUN'
+        start = self.queue[-1][0] if self.queue else self.target if running else self.pos
+        target = self.move_target(words, start, self.absolute, 53.0 in g)
         rate = RAPID_MM_MIN if self.motion == 0 and not probing else self.feed
         if probing:
             self.probe_left = self.get_parameter('probe_contact_mm').value
-        self.start_move(target, rate, 'RUN')
+        if running:
+            self.queue.append((target, rate))
+        else:
+            self.start_move(target, rate, 'RUN')
         return 'ok'
 
     def move_target(self, words, start, absolute, machine_coords):
@@ -281,9 +308,9 @@ class FakeGrbl(Node):
         self.get_logger().info(f'realtime 0x{byte:02X} -> {state}')
 
     def stop(self, state):
-        """Drop the current move and all queued jogs. Called with the lock held."""
+        """Drop the current move and all queued ones. Called with the lock held."""
         self.target, self.probe_left, self.state = None, None, state
-        self.jogs = []
+        self.queue = []
 
     # ------------------------------------------------------------ simulation
     def on_sim(self):
@@ -303,8 +330,8 @@ class FakeGrbl(Node):
             self.advance(step, dist)
             if self.probe_left is not None:
                 self.probe_left -= step
-            if step == dist and self.jogs:
-                self.target, self.rate = self.jogs.pop(0)
+            if step == dist and self.queue:
+                self.target, self.rate = self.queue.pop(0)
             elif step == dist:
                 if self.probe_left is not None:
                     self.get_logger().warn('ALARM:5 (probe fail, no contact)')
@@ -313,7 +340,7 @@ class FakeGrbl(Node):
     def advance(self, step, dist):
         """Move `step` mm towards the target. Called with the lock held."""
         if dist == 0.0:
-            return      # a queued jog to the point where the one before it has ended
+            return      # a queued move to the point where the one before it has ended
         self.pos = [p + (t - p) * step / dist for p, t in zip(self.pos, self.target)]
 
     # ------------------------------------------------------------ status output (like grbl_ros)
