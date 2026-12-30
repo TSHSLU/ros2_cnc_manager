@@ -670,9 +670,14 @@ class CncManager(Node):
             self.cancel_jog()
         elif state in (MDI, MOVING, RUNNING, HOLD, DISCONNECTED):
             # Hold first so that the reset happens at standstill and GRBL keeps its position.
+            # Only a status from after the hold counts: right after a resume, the last one can
+            # still be the 'HOLD:0' of the pause, and a reset while moving loses the position.
+            with self.lock:
+                seq = self.status_seq
             self.realtime(FEED_HOLD)
             with self.lock:
-                if not self.lock.wait_for(lambda: self.grbl == 'HOLD:0', HOLD_WAIT_S):
+                if not self.lock.wait_for(lambda: self.grbl == 'HOLD:0'
+                                          and self.status_seq > seq + 1, HOLD_WAIT_S):
                     note = ' (Hold:0 nicht erreicht, Reset trotzdem)'
             self.realtime(RESET)
         elif state in (HOMING, PROBING):
